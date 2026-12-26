@@ -51,7 +51,15 @@ function fakeBatch(result: SessionResult) {
 
 const batchResult: SessionResult = { ok: true, text: "From the batch path.", rawText: "From the batch path", language: "English", durationMs: 1000, asrMs: 900, polishMs: null, polished: false, translated: false, chunks: 1 };
 
-function setup(o: { polish?: (text: string, translate: boolean) => Promise<string | null>; translate?: boolean; silent?: boolean; finalWaitMs?: number } = {}) {
+/** Loud enough to count as speech, in 100 ms bursts over a quiet floor. */
+function speech(ms: number): Buffer {
+  const out = Buffer.alloc(ms * 32);
+  for (let i = 0; i < out.length / 2; i += 1) out.writeInt16LE(Math.floor(i / 1600) % 3 === 2 ? 0 : Math.round(Math.sin(i / 3) * 8000), i * 2);
+  return out;
+}
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+function setup(o: { polish?: (text: string, translate: boolean) => Promise<string | null>; translate?: boolean; silent?: boolean; finalWaitMs?: number; now?: () => number } = {}) {
   const socket = new FakeSocket();
   const { decoder, start } = fakeDecoder({ silent: o.silent });
   const batch = fakeBatch(batchResult);
@@ -64,6 +72,8 @@ function setup(o: { polish?: (text: string, translate: boolean) => Promise<strin
     polish: o.polish ?? null,
     translate: o.translate ?? false,
     finalWaitMs: o.finalWaitMs ?? 1000,
+    settleMs: 40,
+    ...(o.now === undefined ? {} : { now: o.now }),
   });
   return { socket, decoder, batch, openSocket, session };
 }
@@ -122,6 +132,7 @@ describe("RealtimeSession", () => {
       translated: false,
       chunks: 2,
       model: "scribe_v2_realtime",
+      speechMs: 0,
     });
     expect(polish).toHaveBeenCalledWith("First thought. And the rest.", false, expect.any(AbortSignal));
     expect(socket.closed).toBe(true);
@@ -234,5 +245,81 @@ describe("RealtimeSession", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it("keeps every transcript that arrives after the final commit, in order", async () => {
+    const { socket, session, batch } = setup();
+    socket.emit({ message_type: "session_started" });
+    session.append(pcm(3200));
+    const finishing = session.finish();
+    await vi.waitFor(() => expect(socket.commits).toBe(1));
+    for (const text of ["First sentence.", "", "Second sentence.", "Last sentence."]) {
+      socket.emit({ message_type: "committed_transcript", text });
+      await pause(15);
+    }
+    expect(await finishing).toMatchObject({ ok: true, rawText: "First sentence. Second sentence. Last sentence.", chunks: 3 });
+    expect(batch.fallback).not.toHaveBeenCalled();
+  });
+
+  it("waits while words are still pending after the final commit", async () => {
+    const { socket, session } = setup();
+    socket.emit({ message_type: "session_started" });
+    session.append(pcm(3200));
+    const finishing = session.finish();
+    await vi.waitFor(() => expect(socket.commits).toBe(1));
+    socket.emit({ message_type: "committed_transcript", text: "" });
+    socket.emit({ message_type: "partial_transcript", text: "Everything I" });
+    await pause(80); // longer than the settle time
+    socket.emit({ message_type: "committed_transcript", text: "Everything I said." });
+    expect(await finishing).toMatchObject({ ok: true, rawText: "Everything I said." });
+  });
+
+  it("recognises the whole recording again when far too few words came back, and keeps the fuller text", async () => {
+    const lost = setup();
+    lost.socket.emit({ message_type: "session_started" });
+    for (let i = 0; i < 20; i += 1) lost.session.append(speech(500));
+    const finishing = lost.session.finish();
+    // Ten seconds arrived at once: that is a backlog, so realtime is not even asked.
+    expect(await finishing).toEqual(batchResult);
+    expect(lost.socket.commits).toBe(0);
+
+    let clock = 0;
+    const live = setup({ now: () => clock });
+    live.socket.emit({ message_type: "session_started" });
+    for (let i = 0; i < 20; i += 1) {
+      clock += 500;
+      live.session.append(speech(500));
+    }
+    const answer = live.session.finish();
+    await vi.waitFor(() => expect(live.socket.commits).toBe(1));
+    live.socket.emit({ message_type: "committed_transcript", text: "Hi." });
+    expect(await answer).toEqual(batchResult); // ~6.7 s of speech cannot be "Hi."
+    expect(Buffer.concat(live.batch.appended).length).toBe(20 * 500 * 32);
+  });
+
+  it("a cancel reaches the whole-recording path once it has taken over", async () => {
+    const cancelled = vi.fn();
+    let release: (r: SessionResult) => void = () => undefined;
+    const whole: Session = { append: () => undefined, finish: () => new Promise((resolve) => (release = resolve)), cancel: cancelled, lastActivityAt: 0 };
+    const { socket, session, batch } = setup();
+    batch.fallback.mockImplementation(() => whole);
+    session.append(pcm(100));
+    socket.onerror?.({});
+    const finishing = session.finish();
+    await vi.waitFor(() => expect(batch.fallback).toHaveBeenCalled());
+    session.cancel();
+    expect(cancelled).toHaveBeenCalled();
+    release({ ok: false, code: "cancelled", message: "x" });
+    expect(await finishing).toMatchObject({ ok: false, code: "cancelled" });
+  });
+
+  it("says so when the microphone gave nothing but digital silence", async () => {
+    const { socket, session } = setup();
+    socket.emit({ message_type: "session_started" });
+    session.append(pcm(3000 * 32, 0));
+    const finishing = session.finish();
+    await vi.waitFor(() => expect(socket.commits).toBe(1));
+    socket.emit({ message_type: "committed_transcript", text: "" });
+    expect(await finishing).toMatchObject({ ok: true, text: "", note: expect.stringContaining("Only silence") });
   });
 });

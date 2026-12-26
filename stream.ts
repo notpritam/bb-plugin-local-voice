@@ -74,8 +74,14 @@ export type SessionResult =
       chunks: number;
       /** The model that answered when it differs from the session's (Scribe v2 Realtime). */
       model?: string;
+      /** Which engine the text came from (absent = ElevenLabs). */
+      engine?: "scribe" | "whisper";
+      /** Speech in the audio, from its loudness. */
+      speechMs?: number;
+      /** A plain sentence for the recordings list when the text may be incomplete. */
+      note?: string;
     }
-  | { ok: false; code: "cancelled" | "asr_failed" | "decode_failed"; message: string; cause?: unknown };
+  | { ok: false; code: "cancelled" | "asr_failed" | "decode_failed" | "no_words"; message: string; cause?: unknown };
 
 /** RMS level in dBFS of a PCM byte range; -Infinity for digital silence. */
 export function pcmRmsDb(pcm: Buffer, fromByte = 0, toByte = pcm.length): number {

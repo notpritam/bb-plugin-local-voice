@@ -8,6 +8,8 @@ import {
   buildFormatPrompt,
   formatTimeLimitMs,
   needsFormatting,
+  type FormatTarget,
+  type FormatterOptions,
   type QueryFn,
 } from "./formatter";
 import { parsePersona } from "./profile";
@@ -40,6 +42,8 @@ function fakeQuery(reply: (text: string, system: string) => Promise<string> | st
 }
 
 const signal = () => new AbortController().signal;
+/** English output from haiku on the host's own login, unless told otherwise. */
+const target = (o: Partial<FormatTarget> = {}): FormatTarget => ({ model: "haiku", translate: true, route: null, ...o });
 let formatter: ClaudeFormatter | null = null;
 afterEach(() => {
   formatter?.dispose();
@@ -100,7 +104,7 @@ describe("ClaudeFormatter", () => {
   it("runs haiku with thinking off, no tools, no settings, one turn, on the dictation tag", async () => {
     const { queryImpl, calls } = fakeQuery((text) => (text.includes("कल का") ? "Kal ka meeting reschedule kar do." : "?"));
     formatter = new ClaudeFormatter({ cwd: "/tmp/lv-test-cwd", queryImpl, executable: "/bin/claude-test" });
-    await expect(formatter.format("कल का meeting reschedule कर दो", { translate: false, model: "haiku", signal: signal() })).resolves.toBe("Kal ka meeting reschedule kar do.");
+    await expect(formatter.format("कल का meeting reschedule कर दो", target({ translate: false }), { signal: signal() })).resolves.toBe("Kal ka meeting reschedule kar do.");
     const o = calls[0]!.options;
     expect(o).toMatchObject({
       model: "haiku",
@@ -126,7 +130,7 @@ describe("ClaudeFormatter", () => {
       return "Reschedule tomorrow's meeting.";
     });
     formatter = new ClaudeFormatter({ cwd: "/tmp/x", queryImpl, executable: null });
-    await formatter.format("कल का meeting reschedule कर दो", { translate: true, model: "haiku", signal: signal() });
+    await formatter.format("कल का meeting reschedule कर दो", target(), { signal: signal() });
     expect(seen).toBe("<dictation>\nकल का meeting reschedule कर दो\n</dictation>");
     expect(system).toContain("Write the message in English");
   });
@@ -134,21 +138,21 @@ describe("ClaudeFormatter", () => {
   it("does not call Claude for short English", async () => {
     const { queryImpl, calls } = fakeQuery(() => "never");
     formatter = new ClaudeFormatter({ cwd: "/tmp/x", queryImpl, executable: null });
-    await expect(formatter.format("Ship it.", { translate: true, model: "haiku", signal: signal() })).resolves.toBeNull();
+    await expect(formatter.format("Ship it.", target(), { signal: signal() })).resolves.toBeNull();
     expect(calls).toHaveLength(0);
   });
 
   it("keeps a warm spare: warm() starts a process before the text exists, and a new spare follows each dictation", async () => {
     const { queryImpl, calls } = fakeQuery(() => "Done, ship it today please.");
     formatter = new ClaudeFormatter({ cwd: "/tmp/x", queryImpl, executable: null });
-    formatter.warm("haiku", true);
+    formatter.warm(target());
     expect(calls).toHaveLength(1);
     expect(formatter.hasSpare).toBe(true);
-    await formatter.format("done ship it today and all", { translate: true, model: "haiku", signal: signal() });
+    await formatter.format("done ship it today and all", target(), { signal: signal() });
     expect(calls).toHaveLength(2); // the spare answered; the next one is already up
     expect(formatter.hasSpare).toBe(true);
     // A different language rule replaces the spare.
-    formatter.warm("haiku", false);
+    formatter.warm(target({ translate: false }));
     expect(calls).toHaveLength(3);
     expect(String(calls[2]!.options.systemPrompt)).toContain("Latin letters");
   });
@@ -157,7 +161,7 @@ describe("ClaudeFormatter", () => {
     vi.useFakeTimers();
     const { queryImpl } = fakeQuery(() => "x");
     formatter = new ClaudeFormatter({ cwd: "/tmp/x", queryImpl, executable: null, idleMs: 1000 });
-    formatter.warm("haiku", true);
+    formatter.warm(target());
     expect(formatter.hasSpare).toBe(true);
     vi.advanceTimersByTime(1001);
     expect(formatter.hasSpare).toBe(false);
@@ -168,37 +172,37 @@ describe("ClaudeFormatter", () => {
     let f = fakeQuery(() => new Promise<string>(() => {}));
     formatter = new ClaudeFormatter({ cwd: "/tmp/x", queryImpl: f.queryImpl, executable: null });
     const started = Date.now();
-    await expect(formatter.format(text, { translate: true, model: "haiku", signal: signal(), timeoutMs: 50 })).resolves.toBeNull();
+    await expect(formatter.format(text, target(), { signal: signal(), timeoutMs: 50 })).resolves.toBeNull();
     expect(Date.now() - started).toBeLessThan(1000);
     formatter.dispose();
 
     f = fakeQuery(() => Promise.reject(new Error("not logged in")));
     formatter = new ClaudeFormatter({ cwd: "/tmp/x", queryImpl: f.queryImpl, executable: null });
-    await expect(formatter.format(text, { translate: true, model: "haiku", signal: signal() })).resolves.toBeNull();
+    await expect(formatter.format(text, target(), { signal: signal() })).resolves.toBeNull();
     formatter.dispose();
 
     f = fakeQuery(() => "  ");
     formatter = new ClaudeFormatter({ cwd: "/tmp/x", queryImpl: f.queryImpl, executable: null });
-    await expect(formatter.format(text, { translate: true, model: "haiku", signal: signal() })).resolves.toBeNull();
+    await expect(formatter.format(text, target(), { signal: signal() })).resolves.toBeNull();
     formatter.dispose();
 
     f = fakeQuery(() => "Sure! Here is a detailed plan for shipping the dashboard today, step by step, with owners and timelines for each part.");
     formatter = new ClaudeFormatter({ cwd: "/tmp/x", queryImpl: f.queryImpl, executable: null });
-    await expect(formatter.format(text, { translate: true, model: "haiku", signal: signal() })).resolves.toBeNull();
+    await expect(formatter.format(text, target(), { signal: signal() })).resolves.toBeNull();
 
     const throwing: QueryFn = () => {
       throw new Error("spawn failed");
     };
     formatter.dispose();
     formatter = new ClaudeFormatter({ cwd: "/tmp/x", queryImpl: throwing, executable: null });
-    await expect(formatter.format(text, { translate: true, model: "haiku", signal: signal() })).resolves.toBeNull();
+    await expect(formatter.format(text, target(), { signal: signal() })).resolves.toBeNull();
   });
 
   it("gives up when the session is cancelled", async () => {
     const f = fakeQuery(() => new Promise<string>(() => {}));
     formatter = new ClaudeFormatter({ cwd: "/tmp/x", queryImpl: f.queryImpl, executable: null });
     const controller = new AbortController();
-    const pending = formatter.format("so basically we need to ship the dashboard today", { translate: true, model: "haiku", signal: controller.signal });
+    const pending = formatter.format("so basically we need to ship the dashboard today", target(), { signal: controller.signal });
     controller.abort();
     await expect(pending).resolves.toBeNull();
   });
@@ -207,10 +211,10 @@ describe("ClaudeFormatter", () => {
 describe("one-shot uses (classify, profile)", () => {
   it("askClaude returns the answer or null", async () => {
     const { queryImpl, calls } = fakeQuery(() => '{"labels":["prompt","note"]}');
-    await expect(askClaude({ cwd: "/tmp/x", queryImpl, executable: null }, { model: "haiku", system: "S", prompt: "P", timeoutMs: 1000 })).resolves.toBe('{"labels":["prompt","note"]}');
+    await expect(askClaude({ cwd: "/tmp/x", queryImpl, executable: null }, { model: "haiku", route: null, system: "S", prompt: "P", timeoutMs: 1000 })).resolves.toBe('{"labels":["prompt","note"]}');
     expect(calls[0]!.options).toMatchObject({ model: "haiku", systemPrompt: "S", thinking: { type: "disabled" }, maxTurns: 1 });
     const silent = fakeQuery(() => new Promise<string>(() => {}));
-    await expect(askClaude({ cwd: "/tmp/x", queryImpl: silent.queryImpl, executable: null }, { model: "haiku", system: "S", prompt: "P", timeoutMs: 20 })).resolves.toBeNull();
+    await expect(askClaude({ cwd: "/tmp/x", queryImpl: silent.queryImpl, executable: null }, { model: "haiku", route: null, system: "S", prompt: "P", timeoutMs: 20 })).resolves.toBeNull();
   });
 
   it("parses batch labels aligned with the texts", () => {
@@ -231,37 +235,97 @@ describe("one-shot uses (classify, profile)", () => {
   });
 });
 
-describe("Claude route", () => {
-  it("uses bb's Account Pooler when its token file is there, else the host's own login", async () => {
-    const { mkdtemp, writeFile, rm } = await import("node:fs/promises");
-    const os = await import("node:os");
-    const path = await import("node:path");
-    const { poolEnv } = await import("./formatter");
-    const dir = await mkdtemp(path.join(os.tmpdir(), "lv-pool-"));
-    try {
-      const tokenFile = path.join(dir, "hub-token-host_x.json");
-      expect(poolEnv(null)).toEqual({});
-      expect(poolEnv({ baseUrl: "http://127.0.0.1:1/pool", tokenFile })).toEqual({});
-      await writeFile(tokenFile, JSON.stringify({ hostId: "host_x", value: "tok" }));
-      expect(poolEnv({ baseUrl: "http://127.0.0.1:1/pool", tokenFile })).toEqual({ ANTHROPIC_BASE_URL: "http://127.0.0.1:1/pool", ANTHROPIC_AUTH_TOKEN: "tok" });
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
+describe("the way to Claude", () => {
+  const route = { baseUrl: "http://pool", token: "tok" };
+  const env = (call: Call) => call.options.env as Record<string, string | undefined>;
+  const text = "so basically we need to ship the two dashboards today";
+
+  it("takes the route it is given, and keeps Claude Code off the host's own login meanwhile", async () => {
+    const { queryImpl, calls } = fakeQuery(() => "Ship the 2 dashboards today.");
+    formatter = new ClaudeFormatter({ cwd: "/tmp/x", queryImpl, executable: null });
+    await formatter.format(text, target({ route }), { signal: signal() });
+    await askClaude({ cwd: "/tmp/x", queryImpl, executable: null }, { model: "haiku", route, system: "S", prompt: "P", timeoutMs: 1000 });
+    for (const call of calls) expect(env(call)).toMatchObject({ ANTHROPIC_BASE_URL: "http://pool", ANTHROPIC_AUTH_TOKEN: "tok", CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST: "1" });
   });
 
-  it("passes the route into each CLI start and treats a CLI error message as a failure", async () => {
-    const calls: Record<string, unknown>[] = [];
-    const errorQuery: QueryFn = (params) => {
-      calls.push(params.options as Record<string, unknown>);
-      async function* run(): AsyncGenerator<SDKMessage> {
-        yield { type: "assistant", error: "authentication_failed", message: { content: [{ type: "text", text: "Failed to authenticate: OAuth session expired" }] } } as unknown as SDKMessage;
-        yield { type: "result", subtype: "success", is_error: true } as unknown as SDKMessage;
-      }
-      return run();
+  it("without one, leaves the environment as it is: the host's own login", async () => {
+    vi.stubEnv("ANTHROPIC_BASE_URL", undefined);
+    vi.stubEnv("CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST", undefined);
+    const { queryImpl, calls } = fakeQuery(() => "Ship the 2 dashboards today.");
+    formatter = new ClaudeFormatter({ cwd: "/tmp/x", queryImpl, executable: null });
+    await formatter.format(text, target(), { signal: signal() });
+    expect(env(calls[0]!).ANTHROPIC_BASE_URL).toBeUndefined();
+    expect(env(calls[0]!).CLAUDE_CODE_PROVIDER_MANAGED_BY_HOST).toBeUndefined();
+    vi.unstubAllEnvs();
+  });
+
+  it("replaces a waiting process whose route is no longer the one", async () => {
+    const { queryImpl, calls } = fakeQuery(() => "Ship the 2 dashboards today.");
+    formatter = new ClaudeFormatter({ cwd: "/tmp/x", queryImpl, executable: null });
+    formatter.warm(target());
+    formatter.warm(target({ route }));
+    formatter.warm(target({ route: { ...route } }));
+    expect(calls).toHaveLength(2);
+    formatter.warm(target({ route: { ...route, token: "new" } }));
+    expect(calls.map((call) => env(call).ANTHROPIC_AUTH_TOKEN).slice(1)).toEqual(["tok", "new"]);
+  });
+});
+
+describe("what the user hears when Claude does not clean up", () => {
+  const text = "so basically we need to ship the two dashboards today";
+  /** The CLI reports an error the way it does: as an assistant message. */
+  const failing = (error: string): QueryFn => () =>
+    (async function* (): AsyncGenerator<SDKMessage> {
+      yield { type: "assistant", error, message: { content: [{ type: "text", text: "Failed to authenticate: OAuth session expired" }] } } as unknown as SDKMessage;
+      yield { type: "result", subtype: "success", is_error: true } as unknown as SDKMessage;
+    })();
+  async function outcome(queryImpl: QueryFn, o: Partial<FormatTarget> = {}, format: { signal?: AbortSignal; timeoutMs?: number } = {}) {
+    const onOutcome = vi.fn<NonNullable<FormatterOptions["onOutcome"]>>();
+    formatter?.dispose();
+    formatter = new ClaudeFormatter({ cwd: "/tmp/x", queryImpl, executable: null, onOutcome });
+    const answer = await formatter.format(text, target(o), { signal: signal(), ...format });
+    return { answer, outcomes: onOutcome.mock.calls.map(([problem]) => problem) };
+  }
+  const route = { baseUrl: "http://pool", token: "tok" };
+
+  it("nothing, when Claude answers, even with something that cannot be used", async () => {
+    expect(await outcome(fakeQuery(() => "Ship the 2 dashboards today.").queryImpl)).toEqual({ answer: "Ship the 2 dashboards today.", outcomes: [null] });
+    expect(await outcome(fakeQuery(() => " ").queryImpl)).toEqual({ answer: null, outcomes: [null] });
+  });
+
+  it("says what is wrong and what to do about it", async () => {
+    const said = async (error: string, o: Partial<FormatTarget> = {}) => {
+      const { answer, outcomes } = await outcome(failing(error), o);
+      expect(answer).toBeNull(); // an error message is never taken for the text
+      expect(outcomes).toEqual([{ message: expect.any(String), cause: `Claude: ${error}` }]);
+      return outcomes[0]!.message;
     };
-    formatter = new ClaudeFormatter({ cwd: "/tmp/x", queryImpl: errorQuery, executable: null, env: () => ({ ANTHROPIC_BASE_URL: "http://pool" }) });
-    await expect(formatter.format("so basically we need to ship the two dashboards today", { translate: true, model: "haiku", signal: signal() })).resolves.toBeNull();
-    expect((calls[0]!.env as Record<string, string>).ANTHROPIC_BASE_URL).toBe("http://pool");
-    await expect(askClaude({ cwd: "/tmp/x", queryImpl: errorQuery, executable: null }, { model: "haiku", system: "S", prompt: "P", timeoutMs: 1000 })).resolves.toBeNull();
+    expect(await said("authentication_failed")).toMatch(/^Claude Code is not signed in on \S+\. Sign in there, or add a Claude account to bb's Account Pooler\.$/u);
+    expect(await said("authentication_failed", { route })).toBe("No Claude account in bb's Account Pooler works.");
+    expect(await said("rate_limit")).toBe("Claude's usage limit is reached.");
+    expect(await said("overloaded")).toBe("Claude is having trouble right now.");
+    expect(await said("model_not_found", { model: "haikoo" })).toBe('Claude has no model "haikoo". Change it in this plugin\'s settings.');
+    expect(await said("billing_error")).toBe("There is a problem with the Claude account. Check it on claude.ai.");
+    expect(await said("invalid_request")).toBe("Claude gave no answer.");
+  });
+
+  it("says when it took too long, and when Claude Code did not run", async () => {
+    const never = fakeQuery(() => new Promise<string>(() => {})).queryImpl;
+    expect((await outcome(never, {}, { timeoutMs: 20 })).outcomes).toEqual([{ message: "Claude took too long.", cause: "Claude: timeout" }]);
+    const missing: QueryFn = () => {
+      throw new Error("Claude Code native binary not found at /bin/claude.");
+    };
+    expect((await outcome(missing)).outcomes).toEqual([{ message: expect.stringMatching(/^Claude Code did not run on \S+\. Is it installed there\?$/u), cause: "Claude Code native binary not found at /bin/claude." }]);
+  });
+
+  it("nothing, when the user no longer wants the text, or Claude was not asked", async () => {
+    const controller = new AbortController();
+    const pending = outcome(fakeQuery(() => new Promise<string>(() => {})).queryImpl, {}, { signal: controller.signal });
+    controller.abort();
+    expect(await pending).toEqual({ answer: null, outcomes: [] });
+    const onOutcome = vi.fn();
+    formatter = new ClaudeFormatter({ cwd: "/tmp/x", queryImpl: failing("overloaded"), executable: null, onOutcome });
+    expect(await formatter.format("Ship it.", target(), { signal: signal() })).toBeNull();
+    expect(onOutcome).not.toHaveBeenCalled();
   });
 });

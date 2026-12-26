@@ -1,5 +1,5 @@
 // Writes the "Your voice" persona with Claude, as JSON.
-import { askClaude, jsonIn, type ClaudeRuntime } from "./formatter.js";
+import { askClaude, jsonIn, type ClaudeRuntime, type ClaudeTarget } from "./formatter.js";
 
 export interface Persona {
   title: string;
@@ -29,8 +29,8 @@ export function parsePersona(reply: string | null): Persona | null {
   return persona.title === "" || persona.description === "" ? null : persona;
 }
 
-export async function generatePersona(rt: ClaudeRuntime, o: { sample: string[]; stats: string; model: string; signal?: AbortSignal }): Promise<Persona | null> {
+export async function generatePersona(rt: ClaudeRuntime, o: ClaudeTarget & { sample: string[]; stats: string; signal?: AbortSignal }): Promise<Persona | null> {
   const user = `Stats:\n${o.stats}\n\nSample of dictations (newest first):\n${o.sample.map((s) => `- ${s}`).join("\n")}`;
-  const reply = await askClaude(rt, { model: o.model, system: SYSTEM, prompt: user.slice(0, 12_000), timeoutMs: 90_000, ...(o.signal === undefined ? {} : { signal: o.signal }) });
+  const reply = await askClaude(rt, { model: o.model, route: o.route, system: SYSTEM, prompt: user.slice(0, 12_000), timeoutMs: 90_000, ...(o.signal === undefined ? {} : { signal: o.signal }) });
   return parsePersona(reply);
 }

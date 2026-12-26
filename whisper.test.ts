@@ -8,7 +8,9 @@ import {
   configFromSettings,
   expandHome,
   failure,
+  complaint,
   lastLine,
+  sentence,
   resolveModelPath,
   wavDurationMs,
   wavRmsDb,
@@ -120,6 +122,17 @@ describe("misc", () => {
   it("lastLine returns the last non-empty line", () => {
     expect(lastLine("a\nb\n\n")).toBe("b");
     expect(lastLine("")).toBe("");
+  });
+  it("complaint finds the error in front of whisper.cpp's manual", () => {
+    const manual = "error: model file not found 'x.bin'\n\nusage: whisper-cli [options] file0\n  -vo N, --vad-samples-overlap N [0.10   ] VAD samples overlap\n";
+    expect(complaint(manual)).toBe("model file not found 'x.bin'");
+    expect(complaint("[in#0] Error opening input\nInvalid data found when processing input\n")).toBe("Invalid data found when processing input");
+    expect(complaint("")).toBe("");
+  });
+  it("sentence makes one line that ends in a full stop", () => {
+    expect(sentence("Service\n Unavailable ")).toBe("Service Unavailable.");
+    expect(sentence("Try again later.")).toBe("Try again later.");
+    expect(sentence("  ")).toBe("");
   });
   it("failure builds the contract shape", () => {
     expect(failure("timeout", "slow")).toEqual({ ok: false, code: "timeout", message: "slow" });

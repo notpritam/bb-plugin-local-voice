@@ -1,6 +1,6 @@
 // Labels dictations with a content category, all of a batch in one Claude call.
 import { CATEGORIES, type Category } from "./contract.js";
-import { askClaude, jsonIn, type ClaudeRuntime } from "./formatter.js";
+import { askClaude, jsonIn, type ClaudeRuntime, type ClaudeTarget } from "./formatter.js";
 
 const SYSTEM =
   "Classify each dictated text into exactly one category: " +
@@ -23,8 +23,8 @@ export function parseLabels(reply: string | null, count: number): (Category | nu
   });
 }
 
-export async function classifyTexts(rt: ClaudeRuntime, o: { texts: readonly string[]; model: string; signal?: AbortSignal }): Promise<(Category | null)[]> {
+export async function classifyTexts(rt: ClaudeRuntime, o: ClaudeTarget & { texts: readonly string[]; signal?: AbortSignal }): Promise<(Category | null)[]> {
   if (o.texts.length === 0) return [];
-  const reply = await askClaude(rt, { model: o.model, system: SYSTEM, prompt: classifyPrompt(o.texts), timeoutMs: 60_000, ...(o.signal === undefined ? {} : { signal: o.signal }) });
+  const reply = await askClaude(rt, { model: o.model, route: o.route, system: SYSTEM, prompt: classifyPrompt(o.texts), timeoutMs: 60_000, ...(o.signal === undefined ? {} : { signal: o.signal }) });
   return parseLabels(reply, o.texts.length);
 }

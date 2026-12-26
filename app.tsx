@@ -1,30 +1,38 @@
 import { definePluginApp } from "@get-bb/plugin-sdk/app";
 import "./app.css";
+import { collectLeftovers, voiceClient } from "./client";
 import { installComposerBridge } from "./composer-bridge";
-import { createRpcTransport, retryClip } from "./rec-client";
-import { createStreamingRecorder, describeFailure, isVoiceSupported } from "./voice-capture";
-import { VoicePage } from "./insights/ui/VoicePage";
+import { RecordingBanner } from "./insights/ui/RecordingBanner";
+import { VoiceMenu, VoicePage } from "./insights/ui/VoicePage";
+import { installNativeRecorder } from "./native-recorder";
+import { createStreamingRecorder, describeDockFailure, isVoiceSupported, retryRecording } from "./voice-capture";
 import { mountVoiceDock } from "./voice-dock";
 
 export default definePluginApp((app) => {
-  app.slots.navPanel({ id: "voice", title: "Voice", icon: "Mic", path: "voice", component: VoicePage });
+  app.slots.navPanel({ id: "voice", title: "Voice", icon: "Mic", path: "voice", component: VoicePage, headerContent: VoiceMenu });
+  app.composer.customize({ id: "voice", scopes: ["thread", "new-thread"], banners: [{ id: "recordings", chrome: "bare", component: RecordingBanner }] });
   app.contentScripts.register({
     id: "voice-dock",
-    mount: ({ signal, pluginId }) => {
+    mount: ({ signal }) => {
+      const client = voiceClient();
+      const { rpc, outbox } = client;
+      // First of all: send what an earlier page could not.
+      outbox.start(signal);
+      collectLeftovers(client, signal);
       // No mic without HTTPS + MediaRecorder; bb's own composer hides its mic the same way.
       if (!isVoiceSupported()) return;
-      // The bridge wraps fetch; build our transport on the native one so our own calls never loop through it.
-      const rpc = createRpcTransport(pluginId, window.fetch.bind(window));
-      const bridge = installComposerBridge({ win: window, rpc });
+      const bridge = installComposerBridge({ win: window, rpc, outbox });
+      const Recorder = bridge.NativeMediaRecorder;
+      const restorePhone = installNativeRecorder({ win: window, outbox, Recorder });
       const unmount = mountVoiceDock({
         signal,
-        // The dock records with the native recorder: the bridged one would open a second, phantom composer session.
-        createRecorder: () => createStreamingRecorder({ rpc, surface: "field", MediaRecorderImpl: bridge.NativeMediaRecorder }),
-        retry: (clipId, retrySignal) => retryClip(rpc, clipId, retrySignal),
-        describeFailure,
+        createRecorder: () => createStreamingRecorder({ rpc, outbox, Recorder }),
+        retry: (clipId) => retryRecording(rpc, clipId),
+        describeFailure: describeDockFailure,
       });
       return () => {
         unmount();
+        restorePhone();
         bridge.uninstall();
       };
     },

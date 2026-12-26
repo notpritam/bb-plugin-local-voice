@@ -51,7 +51,7 @@ export function UsageTab() {
   return (
     <div className="bbv-grid">
       <StatCard value={wpm.value === null ? "—" : String(wpm.value)} label="Words per minute">
-        <Gauge fraction={wpm.value === null ? 0 : Math.min(1, wpm.value / 200)} caption="Top" value={wpm.topPercent === null ? "—" : `Top ${wpm.topPercent}%`} />
+        <Gauge fraction={wpm.value === null ? 0 : Math.min(1, wpm.value / 200)} caption="Top" value={wpm.topPercent === null ? "—" : `${wpm.topPercent}%`} />
       </StatCard>
       <StatCard value={fmtInt(fixes.edits)} label="Fixes made while polishing">
         <div className="bbv-lines">
@@ -63,8 +63,9 @@ export function UsageTab() {
         <div className="bbv-lines">
           <div>{totals.books >= 1 ? `You've written ${totals.books} books!` : `${fmtInt(totals.clips)} clips · ${fmtDuration(totals.durationMs)} of speech`}</div>
           <div className="bbv-split">
-            <div className="bbv-split-a" style={{ width: `${composerShare}%` }}>Composer</div>
-            <div className="bbv-split-b">Fields & CLI</div>
+            {/* A sliver has no room for its name. */}
+            <div className="bbv-split-a" title="Composer" style={{ width: `${composerShare}%` }}>{composerShare >= 40 ? "Composer" : "\u00a0"}</div>
+            <div className="bbv-split-b" title="Fields & CLI">{composerShare <= 50 ? "Fields & CLI" : "\u00a0"}</div>
           </div>
         </div>
       </StatCard>

@@ -3,7 +3,7 @@
 // primary host (the key is IP-restricted to it).
 import { readFile } from "node:fs/promises";
 import path from "node:path";
-import type { AiServiceErrorCode } from "./whisper.js";
+import { sentence, type AiServiceErrorCode } from "./whisper.js";
 
 export const SCRIBE_URL = "https://api.elevenlabs.io/v1/speech-to-text";
 export const DEFAULT_STT_MODEL = "scribe_v2";
@@ -24,6 +24,8 @@ export class EngineError extends Error {
   constructor(
     readonly code: AiServiceErrorCode,
     message: string,
+    /** Another attempt can succeed (network, timeout, overload); a rejected key or bad request cannot. */
+    readonly retryable = false,
   ) {
     super(message);
     this.name = "EngineError";
@@ -95,19 +97,19 @@ async function readErrorMessage(response: Response): Promise<string> {
 /** An HTTP failure from ElevenLabs → the plugin's error codes, with a plain message. */
 export function scribeHttpError(status: number, detail: string): EngineError {
   if (status === 401 || status === 403) {
-    return new EngineError("service_unavailable", `ElevenLabs rejected the API key (HTTP ${status}): ${detail}. Check the ElevenLabs API key in the Local Voice settings.`);
+    return new EngineError("service_unavailable", `ElevenLabs refused the request (HTTP ${status}): ${sentence(detail)} Check the ElevenLabs API key in the Local Voice settings.`);
   }
-  if (status === 429) return new EngineError("rate_limited", `ElevenLabs is rate-limiting speech-to-text right now: ${detail}`);
-  if (status >= 500) return new EngineError("service_unavailable", `ElevenLabs speech-to-text is unavailable (HTTP ${status}): ${detail}`);
-  return new EngineError("request_failed", `Speech recognition failed (HTTP ${status}): ${detail}`);
+  if (status === 429) return new EngineError("rate_limited", `ElevenLabs is rate-limiting speech-to-text right now: ${sentence(detail)}`, true);
+  if (status >= 500 || status === 408) return new EngineError("service_unavailable", `ElevenLabs is down (HTTP ${status}).`, true);
+  return new EngineError("request_failed", `ElevenLabs could not transcribe this (HTTP ${status}): ${sentence(detail)}`);
 }
 
 function networkError(error: unknown): EngineError {
   if (error instanceof EngineError) return error;
-  if (error instanceof Error && error.name === "AbortError") return new EngineError("timeout", "Speech recognition did not finish in time.");
+  if (error instanceof Error && error.name === "AbortError") return new EngineError("timeout", "ElevenLabs did not answer in time.", true);
   const cause = (error as { cause?: { code?: string; message?: string } } | null)?.cause;
   const detail = cause?.code ?? cause?.message ?? (error instanceof Error ? error.message : String(error));
-  return new EngineError("service_unavailable", `ElevenLabs could not be reached (${detail}).`);
+  return new EngineError("service_unavailable", `ElevenLabs could not be reached (${detail}).`, true);
 }
 
 export interface ScribeRequest {
@@ -152,6 +154,6 @@ export async function scribeRequest(o: ScribeRequest): Promise<{ language: strin
     throw scribeHttpError(response.status, detail);
   }
   const json = (await response.json().catch(() => null)) as { text?: unknown; language_code?: unknown } | null;
-  if (json === null || typeof json.text !== "string") throw new EngineError("invalid_response", "ElevenLabs returned no transcript.");
+  if (json === null || typeof json.text !== "string") throw new EngineError("invalid_response", "ElevenLabs returned no transcript.", true);
   return { language: languageName(json.language_code), text: json.text.trim() };
 }

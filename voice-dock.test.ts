@@ -26,8 +26,9 @@ const blur = (node: HTMLElement, relatedTarget: Element | null = null) => {
   if (relatedTarget === null) node.blur();
 };
 
+const used = vi.fn();
 function fakeRecorder(text = "spoken text") {
-  const recorder: Recorder = { stop: vi.fn(async () => text), cancel: vi.fn() };
+  const recorder: Recorder = { stop: vi.fn(async () => ({ text, used })), cancel: vi.fn(), leave: vi.fn() };
   return recorder;
 }
 
@@ -162,6 +163,7 @@ describe("mountVoiceDock", () => {
   beforeEach(() => {
     controller = new AbortController();
     recorder = fakeRecorder();
+    used.mockClear();
     now = 0;
   });
   function mount(overrides: Partial<Parameters<typeof mountVoiceDock>[0]> = {}) {
@@ -217,8 +219,22 @@ describe("mountVoiceDock", () => {
     dock()!.click();
     await vi.waitFor(() => expect(dock()!.dataset.state).toBe("idle"));
     expect(recorder.stop).toHaveBeenCalledTimes(1);
-    expect(recorder.stop).toHaveBeenCalledTimes(1);
     expect(area.value).toBe("note: spoken text");
+    expect(used).toHaveBeenCalledTimes(1);
+  });
+
+  it("a text whose field is gone is not used up, so it can be offered elsewhere", async () => {
+    mount();
+    const area = el("textarea");
+    focus(area);
+    dock()!.click();
+    await vi.waitFor(() => expect(dock()!.dataset.state).toBe("recording"));
+    now = 1000;
+    area.remove();
+    dock()!.click();
+    await vi.waitFor(() => expect(dock()!.hidden).toBe(true));
+    expect(recorder.stop).toHaveBeenCalledTimes(1);
+    expect(used).not.toHaveBeenCalled();
   });
 
   it("toggles with Ctrl+Shift+Space while a target is focused", async () => {
@@ -275,7 +291,7 @@ describe("mountVoiceDock", () => {
   it("turns into a retry button when the failure kept the clip, and inserts the retried text", async () => {
     const failure = Object.assign(new Error("router down"), { name: "TranscriptionFailed", clipId: 42 });
     (recorder.stop as ReturnType<typeof vi.fn>).mockRejectedValueOnce(failure);
-    const retry = vi.fn(async (clipId: number) => `retried ${clipId}`);
+    const retry = vi.fn(async (clipId: number) => ({ text: `retried ${clipId}`, used }));
     mount({ retry, describeFailure: (e) => `${(e as Error).message} — click to retry` });
     const area = el("textarea");
     focus(area);
@@ -289,7 +305,8 @@ describe("mountVoiceDock", () => {
     expect(dock()!.disabled).toBe(false);
     dock()!.click();
     await vi.waitFor(() => expect(area.value).toBe("retried 42"));
-    expect(retry).toHaveBeenCalledWith(42, expect.any(AbortSignal));
+    expect(retry).toHaveBeenCalledWith(42);
+    expect(used).toHaveBeenCalledTimes(1);
     expect(dock()!.dataset.state).toBe("idle");
     expect(dock()!.classList.contains("bbw-dock-retry")).toBe(false);
   });
@@ -342,14 +359,15 @@ describe("mountVoiceDock", () => {
     expect(event.defaultPrevented).toBe(true);
   });
 
-  it("dispose removes the dock, cancels a live recording, and stops listening", async () => {
+  it("dispose removes the dock, keeps a live recording, and stops listening", async () => {
     const teardown = mount();
     focus(el("textarea"));
     dock()!.click();
     await vi.waitFor(() => expect(dock()!.dataset.state).toBe("recording"));
     teardown();
     expect(dock()).toBeNull();
-    expect(recorder.cancel).toHaveBeenCalledTimes(1);
+    expect(recorder.leave).toHaveBeenCalledTimes(1);
+    expect(recorder.cancel).not.toHaveBeenCalled();
     focus(el("textarea"));
     expect(dock()).toBeNull();
     dispose = null;

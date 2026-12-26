@@ -1,7 +1,7 @@
 import { defineRpcContract, type ExperimentalHostSignals } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
-/** The `<serviceId>` segment of `BB_TRANSCRIPTION=local/<model>`. */
+/** Stable voice service id selected through Settings > AI services. */
 export const LOCAL_VOICE_SERVICE_ID = "local";
 
 export const whisperConfigSchema = z
@@ -18,15 +18,24 @@ export const whisperConfigSchema = z
     sttModel: z.string().min(1).default("scribe_v2"),
     /** Claude model alias for the formatter, classify and the voice profile. */
     formatModel: z.string().min(1).default("haiku"),
-    /** bb's Account Pooler route for Claude on this host (null = the host's own Claude Code login). The token stays in its file. */
-    claudeProxy: z.object({ baseUrl: z.string().min(1), tokenFile: z.string().min(1) }).nullable().default(null),
   });
-// Not strict on purpose: a config.json saved by an older version (serverUrl, polishModel, asrModel) still parses; unknown keys are dropped.
+// Not strict on purpose: a config.json saved by an older version (serverUrl, polishModel, claudeProxy) still parses; unknown keys are dropped.
 export type WhisperConfig = z.infer<typeof whisperConfigSchema>;
 
-const clipId = z.string().regex(/^[a-z0-9-]{8,64}$/u);
-/** A base64 slice of a recording as it arrives from the browser (≤ 2 MiB decoded). */
-const slice = z.string().max(2_800_000);
+/**
+ * bb's Account Pooler as the way to Claude; null = the host's own Claude Code login. It holds a token,
+ * so it comes along with every call that may need it and is neither stored nor logged.
+ */
+export const claudeRouteSchema = z.object({ baseUrl: z.string().min(1), token: z.string().min(1) }).strict();
+export type ClaudeRoute = z.infer<typeof claudeRouteSchema>;
+const claude = claudeRouteSchema.nullable();
+
+/** One transcription job: the recording's uid, plus a suffix when it is transcribed again. */
+const jobId = z.string().regex(/^[a-z0-9-]{8,80}$/u);
+/** Part of a recording, base64 (≤ 4 MiB decoded; bb caps a host call at 8 MiB). A longer recording takes several calls. */
+export const HOST_SLICE_BYTES = 4 * 1024 * 1024;
+const slice = z.string().max(6_000_000);
+export const engineSchema = z.enum(["scribe", "whisper"]);
 
 export const CATEGORIES = ["prompt", "note", "message", "code", "other"] as const;
 export type Category = (typeof CATEGORIES)[number];
@@ -35,6 +44,19 @@ const recAck = z.union([z.object({ ok: z.literal(true) }).strict(), z.object({ o
 
 /** What the server calls on the host worker. */
 export const serverHostContract = defineRpcContract({
+  "ai.voice.transcribe": {
+    input: z.object({
+      serviceId: z.string().min(1), model: z.string().min(1),
+      audioBase64: z.string().max(12_000_000), mimeType: z.string(),
+      filename: z.string(), prompt: z.string().nullable(),
+      timeoutMs: z.number().int().positive(),
+      claude,
+    }).strict(),
+    output: z.union([
+      z.object({ ok: z.literal(true), model: z.string(), text: z.string() }).strict(),
+      z.object({ ok: z.literal(false), code: z.enum(["timeout", "rate_limited", "service_unavailable", "auth_required", "request_failed", "invalid_response"]), message: z.string() }).strict(),
+    ]),
+  },
   configure: {
     input: whisperConfigSchema,
     output: z.object({ ok: z.literal(true) }).strict(),
@@ -44,35 +66,46 @@ export const serverHostContract = defineRpcContract({
     input: z.object({ key: z.string().min(1).max(512) }).strict(),
     output: z.object({ ok: z.literal(true) }).strict(),
   },
-  // ---- Recording sessions: slices stream in, chunks are recognised as they land,
-  // and the outcome comes back as the `rec` signal (no call waits on the model).
+  // ---- Transcription jobs. The recording is already saved on the server; the host only turns it into
+  // text, and the outcome comes back as the `rec` signal (no call waits on a model).
   recStart: {
-    input: z.object({ id: clipId, mime: z.string().min(1), model: z.string().min(1).nullable() }).strict(),
+    input: z
+      .object({
+        id: jobId,
+        mime: z.string().min(1),
+        model: z.string().min(1).nullable(),
+        /** Slices arrive while the user talks (true), or the recording is complete (false). */
+        live: z.boolean(),
+        /** Engines that may answer, in order. */
+        engines: z.array(engineSchema).min(1).max(2),
+        claude,
+      })
+      .strict(),
     output: recAck,
   },
   recAppend: {
-    input: z.object({ id: clipId, seq: z.number().int().nonnegative(), data: slice }).strict(),
+    input: z.object({ id: jobId, data: slice }).strict(),
     output: recAck,
   },
   recFinish: {
-    input: z.object({ id: clipId }).strict(),
+    input: z.object({ id: jobId }).strict(),
     output: recAck,
   },
   recCancel: {
-    input: z.object({ id: clipId }).strict(),
+    input: z.object({ id: jobId }).strict(),
     output: recAck,
   },
-  /** A whole clip at once (retries, the non-streamed fallback); the outcome is the `rec` signal too. */
-  recTranscribe: {
-    input: z.object({ id: clipId, mime: z.string().min(1), model: z.string().min(1).nullable(), data: z.string().max(12_000_000) }).strict(),
-    output: recAck,
+  /** The jobs the worker is on. One that is missing was lost with an earlier worker. */
+  recActive: {
+    input: z.null(),
+    output: z.object({ ids: z.array(jobId) }).strict(),
   },
   classify: {
-    input: z.object({ texts: z.array(z.string().min(1)).min(1).max(20) }).strict(),
+    input: z.object({ texts: z.array(z.string().min(1)).min(1).max(20), claude }).strict(),
     output: z.object({ labels: z.array(z.enum(CATEGORIES).nullable()) }).strict(),
   },
   profile: {
-    input: z.object({ sample: z.array(z.string()).max(300), stats: z.string().max(4000) }).strict(),
+    input: z.object({ sample: z.array(z.string()).max(300), stats: z.string().max(4000), claude }).strict(),
     output: z.union([
       z.object({ ok: z.literal(true), title: z.string(), description: z.string(), catchphrase: z.string(), peakDescription: z.string() }).strict(),
       z.object({ ok: z.literal(false) }).strict(),
@@ -100,14 +133,14 @@ export const clipSignalSchema = z
   .strict();
 export type ClipSignal = z.infer<typeof clipSignalSchema>;
 
-/** The outcome of a recording session. */
+/** The outcome of a transcription job. */
 export const recSignalSchema = z.union([
   z
     .object({
       ok: z.literal(true),
-      id: clipId,
+      id: jobId,
       at: z.number().int().nonnegative(),
-      mime: z.string(),
+      engine: engineSchema,
       model: z.string(),
       language: z.string().nullable(),
       durationMs: z.number().int().nonnegative(),
@@ -118,13 +151,26 @@ export const recSignalSchema = z.union([
       asrMs: z.number().int().nonnegative().nullable(),
       polishMs: z.number().int().nonnegative().nullable(),
       chunks: z.number().int().nonnegative(),
+      /** Set when the text may be incomplete. */
+      note: z.string().nullable(),
     })
     .strict(),
-  z.object({ ok: z.literal(false), id: clipId, at: z.number().int().nonnegative(), code: z.string(), message: z.string() }).strict(),
+  z.object({ ok: z.literal(false), id: jobId, at: z.number().int().nonnegative(), code: z.string(), message: z.string() }).strict(),
 ]);
 export type RecSignal = z.infer<typeof recSignalSchema>;
+
+/** An engine is starting on a job; `why` says what went wrong with the one before it. */
+export const recStageSchema = z.object({ id: jobId, engine: engineSchema, why: z.string().nullable() }).strict();
+export type RecStage = z.infer<typeof recStageSchema>;
+
+/** Why Claude did not clean up a text: in words for the user, and the bare cause for the log. */
+export const cleanUpProblemSchema = z.object({ message: z.string(), cause: z.string() }).strict();
+export type CleanUpProblem = z.infer<typeof cleanUpProblemSchema>;
 
 export const hostSignals = {
   clip: { payload: clipSignalSchema },
   rec: { payload: recSignalSchema },
+  recStage: { payload: recStageSchema },
+  /** After each text Claude was given: null when it answered. */
+  cleanUp: { payload: z.object({ problem: cleanUpProblemSchema.nullable() }).strict() },
 } satisfies ExperimentalHostSignals;

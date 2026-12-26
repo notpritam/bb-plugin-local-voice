@@ -8,7 +8,6 @@ export const DEFAULT_CONFIG: WhisperConfig = {
   polish: true,
   sttModel: "scribe_v2",
   formatModel: "haiku",
-  claudeProxy: null,
 };
 export const MODEL_DOWNLOAD_BASE =
   "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/";
@@ -56,7 +55,7 @@ export function configFromSettings(values: {
   const translate =
     typeof values.translate === "boolean" ? values.translate : DEFAULT_CONFIG.translate;
   const polish = typeof values.polish === "boolean" ? values.polish : DEFAULT_CONFIG.polish;
-  return { modelsDir, threads, translate, polish, sttModel, formatModel, claudeProxy: null };
+  return { modelsDir, threads, translate, polish, sttModel, formatModel };
 }
 
 export function expandHome(p: string, homeDir: string): string {
@@ -121,6 +120,17 @@ export function cleanTranscript(stdout: string): string {
 export function lastLine(text: string): string {
   const lines = text.split(/\r?\n/).map((line) => line.trim()).filter((line) => line !== "");
   return lines[lines.length - 1] ?? "";
+}
+
+/** What went wrong according to a tool's own output: its "error:" line (whisper.cpp prints its whole manual after it), or the last one. */
+export function complaint(stderr: string): string {
+  return /^error: *(\S.*)$/imu.exec(stderr)?.[1]?.trim() ?? lastLine(stderr);
+}
+
+/** One line that ends in a full stop, so that messages can follow each other. */
+export function sentence(text: string): string {
+  const line = text.replace(/\s+/gu, " ").trim();
+  return line === "" || /[.!?]$/u.test(line) ? line : `${line}.`;
 }
 
 /** Below this RMS level the clip is treated as silence and whisper-cli is skipped. */

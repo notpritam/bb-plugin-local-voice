@@ -1,12 +1,14 @@
-import { existsSync } from "node:fs";
-import path from "node:path";
+import os from "node:os";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { claudeRoute } from "./claude-route.js";
 import { LOCAL_VOICE_SERVICE_ID, hostSignals, serverHostContract, type WhisperConfig } from "./contract.js";
 import { deriveClip } from "./insights/clip.js";
 import { FIRST_PROFILE_WORDS, SAMPLE_CLIPS, isProfileDue, sampleTexts, statsSummary, wordsUntilNext } from "./insights/profile-plan.js";
-import { insightsRpcContract, leaderboardRpcContract } from "./insights/rpc.js";
+import { insightsRpcContract, leaderboardRpcContract, modeSchema, type TranscriptionMode } from "./insights/rpc.js";
 import { RateLimiter, hashToken, isoWeekRange, newInviteCode, newMemberId, newToken, previousIsoWeekRange, rankMembers, sanitizeName, validateReportDays } from "./insights/leaderboard.js";
 import { boardRemote, joinRemote, lbFetch, leaveRemote, reportRemote } from "./insights/lb-client.js";
+import type { JobHost } from "./insights/jobs.js";
+import { RecordingStore } from "./insights/recording-store.js";
 import { registerRecordings } from "./insights/recordings.js";
 import { migrate } from "./insights/schema.js";
 import { InsightsStore } from "./insights/store.js";
@@ -18,6 +20,8 @@ import { DEFAULT_CONFIG, configFromSettings } from "./whisper.js";
 export const DEFAULT_LEADERBOARD_URL = "https://voice.notpritam.in/api/v1/plugins/local-voice/http/leaderboard";
 const LB_MEMBER_KEY = "leaderboard.member";
 const LB_PAGE_SIZE = 20;
+/** After Claude gave no answer, the jobs nobody waits for leave it alone this long. */
+const CLAUDE_REST_MS = 30 * 60_000;
 
 interface LeaderboardMember {
   memberId: string;
@@ -31,6 +35,13 @@ export default async function plugin(bb: BbPluginApi) {
       type: "string",
       label: "ElevenLabs API key (speech-to-text; kept on the server and the host, never in the browser)",
       secret: true,
+    },
+    mode: {
+      type: "select",
+      label: "Transcribe with",
+      options: ["auto", "whisper"],
+      experimental_optionLabels: { auto: "ElevenLabs, then Whisper on this machine", whisper: "Whisper on this machine only" },
+      default: "auto",
     },
     polish: {
       type: "boolean",
@@ -49,22 +60,22 @@ export default async function plugin(bb: BbPluginApi) {
     },
     formatModel: {
       type: "string",
-      label: "Claude model for formatting, categories and the voice profile (runs on this host's Claude Code login)",
+      label: "Claude model for formatting, categories and the voice profile (through bb's Account Pooler, or this host's Claude Code login)",
       default: DEFAULT_CONFIG.formatModel,
     },
     audioRetentionDays: {
       type: "string",
-      label: "Keep the audio of finished clips for this many days (0 = forever)",
+      label: "Keep the audio of transcribed recordings for this many days (0 = forever; failed ones are always kept)",
       default: "30",
     },
     modelsDir: {
       type: "string",
-      label: "whisper.cpp fallback: directory holding ggml-<model>.bin files",
+      label: "Whisper: folder with ggml-<model>.bin files (~/.cache/whisper-models is searched too)",
       default: DEFAULT_CONFIG.modelsDir,
     },
     threads: {
       type: "string",
-      label: "whisper.cpp fallback: CPU threads for whisper-cli",
+      label: "Whisper: CPU threads",
       default: String(DEFAULT_CONFIG.threads),
     },
     leaderboard: {
@@ -99,13 +110,34 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
 
+  const host = bb.hosts.experimental_client({ contract: serverHostContract, experimental_signals: hostSignals });
+
   bb.experimental_aiServices.register({
     id: LOCAL_VOICE_SERVICE_ID,
     displayName: "Local Voice (ElevenLabs Scribe + Claude formatting)",
-    kinds: ["voice"],
+    transcribe: async (audio, { signal, hint }) => {
+      signal.throwIfAborted();
+      // The composer's own recording, on a page where the plugin's upload is not running: save it before anything else.
+      if (audio.name.startsWith("recording.")) {
+        return recordings.transcribeFile({ data: Buffer.from(await audio.arrayBuffer()), mime: audio.type || "audio/webm", surface: "composer" }, signal);
+      }
+      const [hostId, config, claude] = await Promise.all([primaryHost(), currentConfig(), claudeRoute(bb)]);
+      const audioBase64 = Buffer.from(await audio.arrayBuffer()).toString("base64");
+      signal.throwIfAborted();
+      const result = await host.call("ai.voice.transcribe", {
+        serviceId: LOCAL_VOICE_SERVICE_ID,
+        model: config.sttModel,
+        audioBase64,
+        mimeType: audio.type,
+        filename: audio.name,
+        prompt: hint,
+        timeoutMs: 10_000,
+        claude,
+      }, { hostId, signal });
+      if (!result.ok) throw new Error(result.message);
+      return result.text;
+    },
   });
-
-  const host = bb.hosts.experimental_client({ contract: serverHostContract, experimental_signals: hostSignals });
 
   // ---- Insights: every finished dictation lands here as a host signal.
   const db = bb.storage.database();
@@ -119,19 +151,39 @@ export default async function plugin(bb: BbPluginApi) {
     bb.realtime.publish("voice-clip", { words: clip.words, day: clip.day });
   });
 
-  // ---- Recordings: the plugin's own path (mic dock, bb's composer via the bridge, retries).
+  // ---- Claude: whether it cleans up the texts, for the Voice page; and a rest for its other jobs when it does not answer.
+  let cleanUpProblem: string | null = null;
+  let claudeRestsUntil = 0;
+  host.experimental_onSignal("cleanUp", ({ payload: { problem } }) => {
+    if (problem === null) claudeRestsUntil = 0;
+    if ((problem?.message ?? null) === cleanUpProblem) return;
+    cleanUpProblem = problem?.message ?? null;
+    if (problem === null) bb.log.info("Claude cleans up texts again");
+    else bb.log.warn(`text not cleaned up: ${problem.message} (${problem.cause})`);
+    bb.realtime.publish("voice-status", {});
+  });
+
+  // ---- Recordings: saved here first, transcribed second (composer, mic dock, retries).
   async function primaryHost(): Promise<string> {
     const { primaryHostId } = await bb.sdk.system.config();
     if (primaryHostId === null) throw new Error("no primary host is connected");
     return primaryHostId;
   }
+  const recordingStore = new RecordingStore(db);
+  const jobHost: JobHost = {
+    // The way to Claude goes along with each job.
+    call: (async (method: "recStart", input: object) =>
+      host.call(method, (method === "recStart" ? { ...input, claude: await claudeRoute(bb) } : input) as never, { hostId: await primaryHost() })) as JobHost["call"],
+  };
   const recordings = registerRecordings({
     bb,
-    store,
-    host: {
-      call: async (method, input) => host.call(method, input as never, { hostId: await primaryHost() }) as Promise<{ ok: boolean; message?: string }>,
-    },
+    store: recordingStore,
+    host: jobHost,
     sttModel: async () => (await currentConfig()).sttModel,
+    mode: async (): Promise<TranscriptionMode> => modeSchema.catch("auto").parse((await settings.get()).mode),
+    setMode: async (mode) => void (await settings.experimental_set({ mode })),
+    serverName: os.hostname(),
+    cleanUpProblem: async () => ((await currentConfig()).polish ? cleanUpProblem : null),
     retentionDays: async () => {
       const raw = (await settings.get()).audioRetentionDays;
       const days = typeof raw === "string" ? Number.parseInt(raw, 10) : Number.NaN;
@@ -139,6 +191,8 @@ export default async function plugin(bb: BbPluginApi) {
     },
   });
   host.experimental_onSignal("rec", ({ payload }) => recordings.onRecSignal(payload));
+  host.experimental_onSignal("recStage", ({ payload }) => recordings.onRecStage(payload));
+  bb.onDispose(() => recordings.close());
 
   // ---- Voice profile: an LLM-written persona refreshed every REFRESH_WORDS words.
   let generating = false;
@@ -155,8 +209,11 @@ export default async function plugin(bb: BbPluginApi) {
       const report = buildUsageReport(store.usageRows(), new Date());
       const texts = store.recentTexts(SAMPLE_CLIPS);
       const top = topWords(texts, 10);
-      const persona = await host.call("profile", { sample: sampleTexts(texts), stats: statsSummary(report, top) }, { hostId: primaryHostId });
-      if (!persona.ok) return { ok: false, message: "the model returned no profile" };
+      const persona = await host.call("profile", { sample: sampleTexts(texts), stats: statsSummary(report, top), claude: await claudeRoute(bb) }, { hostId: primaryHostId });
+      if (!persona.ok) {
+        claudeRestsUntil = Date.now() + CLAUDE_REST_MS;
+        return { ok: false, message: "the model returned no profile" };
+      }
       store.setProfile({
         generatedAt: Date.now(),
         wordsAt: wordsTotal,
@@ -178,8 +235,9 @@ export default async function plugin(bb: BbPluginApi) {
   bb.rpc.register(insightsRpcContract, {
     insights_usage: () => buildUsageReport(store.usageRows(), new Date()),
     insights_clear: () => {
-      store.clear();
+      recordingStore.clearFinished();
       bb.realtime.publish("voice-clip", { words: 0, day: "" });
+      bb.realtime.publish("voice-history", { id: 0, status: "deleted" });
       bb.realtime.publish("voice-profile", { generatedAt: 0 });
       return { ok: true as const };
     },
@@ -421,6 +479,8 @@ export default async function plugin(bb: BbPluginApi) {
   // ---- CLI: the same admin surface from a terminal (or an agent).
   const cliUsage = [
     "Usage:",
+    "  bb local-voice recordings [--limit N] [--json]   # newest recordings: id, state, length, text",
+    "  bb local-voice transcribe <id> [--engine auto|elevenlabs|whisper]   # transcribe a kept recording again",
     "  bb local-voice status                       # engines, members, this week's activity",
     "  bb local-voice invites [--json]             # list invite codes",
     "  bb local-voice invite <label> [--uses N]     # create an invite (default 5 uses)",
@@ -431,8 +491,10 @@ export default async function plugin(bb: BbPluginApi) {
   ].join("\n");
   bb.cli.register({
     name: "local-voice",
-    summary: "Local Voice: leaderboard invites, members and activity",
+    summary: "Local Voice: recordings, and the leaderboard's invites, members and activity",
     commands: [
+      { name: "recordings", summary: "List the newest recordings", usage: "bb local-voice recordings [--limit N] [--json]" },
+      { name: "transcribe", summary: "Transcribe a kept recording again", usage: "bb local-voice transcribe <id> [--engine auto|elevenlabs|whisper]" },
       { name: "status", summary: "Engines, members and this week's activity", usage: "bb local-voice status" },
       { name: "invites", summary: "List invite codes", usage: "bb local-voice invites [--json]" },
       { name: "invite", summary: "Create an invite code", usage: "bb local-voice invite <label> [--uses N]" },
@@ -453,6 +515,23 @@ export default async function plugin(bb: BbPluginApi) {
       const [command, ...rest] = positional;
       const when = (ms: number) => new Date(ms).toISOString().replace("T", " ").slice(0, 16);
       switch (command) {
+        case "recordings": {
+          const clips = recordingStore.history({ before: null, limit: Math.min(200, flag("--limit", 20)), query: null });
+          if (json) return { exitCode: 0, stdout: JSON.stringify(clips.map(({ rawText: _raw, ...clip }) => clip)) };
+          const line = (c: (typeof clips)[number]) => {
+            const text = (c.error ?? c.text).replace(/\s+/gu, " ");
+            return `${c.id}  ${when(c.at)}  ${c.status.padEnd(12)} ${Math.round(c.durationMs / 1000)} s  ${Math.round(c.audioBytes / 1024)} KB  ${text.length > 100 ? `${text.slice(0, 99)}…` : text}`;
+          };
+          return { exitCode: 0, stdout: clips.length === 0 ? "No recordings yet." : clips.map(line).join("\n") };
+        }
+        case "transcribe": {
+          const id = Number.parseInt(rest[0] ?? "", 10);
+          const at = args.indexOf("--engine");
+          const engine = at < 0 ? "auto" : ({ auto: "auto", elevenlabs: "scribe", scribe: "scribe", whisper: "whisper" } as const)[args[at + 1] ?? ""];
+          if (!Number.isFinite(id) || engine === undefined) return { exitCode: 1, stderr: cliUsage };
+          const result = await recordings.transcribe(id, engine, true);
+          return result.ok ? { exitCode: 0, stdout: `Transcribing ${id}. See: bb local-voice recordings` } : { exitCode: 1, stderr: result.message };
+        }
         case undefined:
         case "help":
         case "--help":
@@ -509,17 +588,20 @@ export default async function plugin(bb: BbPluginApi) {
   });
 
   bb.background.schedule("profile", "*/10 * * * *", async () => {
+    if (Date.now() < claudeRestsUntil) return;
     const result = await generateProfile(false);
     if (!result.ok && result.message !== "not due") bb.log.warn(`voice profile: ${result.message ?? "failed"}`);
   });
 
   // Content categories are filled in lazily so the transcription path stays fast.
   bb.background.schedule("classify", "* * * * *", async () => {
+    if (Date.now() < claudeRestsUntil) return;
     const pending = store.uncategorized(20);
     if (pending.length === 0) return;
     const { primaryHostId } = await bb.sdk.system.config();
     if (primaryHostId === null) return;
-    const { labels } = await host.call("classify", { texts: pending.map((p) => p.text) }, { hostId: primaryHostId });
+    const { labels } = await host.call("classify", { texts: pending.map((p) => p.text), claude: await claudeRoute(bb) }, { hostId: primaryHostId });
+    if (labels.every((label) => label === null)) claudeRestsUntil = Date.now() + CLAUDE_REST_MS;
     pending.forEach((p, i) => {
       const label = labels[i];
       if (label) store.setCategory(p.id, label);
@@ -528,21 +610,6 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function currentConfig(): Promise<WhisperConfig> {
     return configFromSettings(await settings.get());
-  }
-
-  /**
-   * Claude on the primary host goes through bb's Account Pooler when it has a token for that host (the route
-   * bb's own Claude threads take there); otherwise the host's own Claude Code login. Only the route and the
-   * token file's path go over; the host reads the token itself.
-   */
-  function claudeProxyFor(primaryHostId: string): WhisperConfig["claudeProxy"] {
-    try {
-      const tokenFile = path.join(bb.server.experimental_dataDir, "plugins", "account-pool", "secrets", "accounts", `hub-token-${primaryHostId}.json`);
-      if (!existsSync(tokenFile)) return null;
-      return { baseUrl: `${bb.server.loopbackBaseUrl.replace(/\/+$/u, "")}/api/v1/plugins/account-pool/http`, tokenFile };
-    } catch {
-      return null;
-    }
   }
 
   // The AI-service call goes straight from core to the host worker, which
@@ -554,7 +621,7 @@ export default async function plugin(bb: BbPluginApi) {
       bb.log.warn("no primary host; local-voice config not pushed");
       return;
     }
-    const config = { ...(await currentConfig()), claudeProxy: claudeProxyFor(primaryHostId) };
+    const config = await currentConfig();
     const options = signal === undefined ? { hostId: primaryHostId } : { hostId: primaryHostId, signal };
     await host.call("configure", config, options);
     // The key goes over on its own and is never logged; an empty setting leaves the host's key file (or env) alone.

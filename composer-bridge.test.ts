@@ -1,7 +1,8 @@
-// @vitest-environment jsdom
-import { describe, expect, it, vi } from "vitest";
+// bb's composer as it drives the bridge, against the real server code.
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { BB_VOICE_PATH, installComposerBridge } from "./composer-bridge";
-import type { RpcTransport } from "./rec-client";
+import { advance, createOmni, noise, settle, sha, type Omni, type Tab } from "./device.testkit";
+import type { Outbox } from "./outbox";
 
 /** Minimal MediaRecorder: addEventListener-based, like the real one bb drives. */
 class FakeNativeRecorder extends EventTarget {
@@ -15,131 +16,173 @@ class FakeNativeRecorder extends EventTarget {
     super();
     this.mimeType = options?.mimeType ?? "audio/webm";
   }
-  start() {
+  start(_timeslice?: number) {
     this.state = "recording";
     this.dispatchEvent(new Event("start"));
   }
-  emit(bytes: string) {
+  emit(data: Uint8Array<ArrayBuffer>) {
     const event = new Event("dataavailable") as Event & { data: Blob };
-    event.data = new Blob([bytes], { type: this.mimeType });
+    event.data = new Blob([data], { type: this.mimeType });
     this.dispatchEvent(event);
   }
   stop() {
     this.state = "inactive";
-    this.emit("tail");
     this.dispatchEvent(new Event("stop"));
   }
 }
+const stream = (video = false) => ({ getAudioTracks: () => [{}], getVideoTracks: () => (video ? [{}] : []), getTracks: () => [] }) as unknown as MediaStream;
 
-const audioStream = { getAudioTracks: () => [{}], getVideoTracks: () => [], getTracks: () => [] } as unknown as MediaStream;
+let omni: Omni;
+let nativeFetch: ReturnType<typeof vi.fn>;
+beforeEach(async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"], now: new Date("2026-12-26T06:00:00Z") });
+  omni = await createOmni();
+  nativeFetch = vi.fn(async () => new Response("native"));
+});
+afterEach(async () => {
+  await omni.close();
+  vi.useRealTimers();
+});
 
-function fakeRpc(results: Record<string, unknown[]> = {}) {
-  const calls: { method: string; input: unknown }[] = [];
-  const rpc: RpcTransport = {
-    call: vi.fn(async (method: string, input: unknown) => {
-      calls.push({ method, input });
-      const queue = results[method];
-      if (queue !== undefined && queue.length > 0) return queue.shift() as never;
-      if (method === "rec_result") return { status: "done", id: 9, text: "From the composer." } as never;
-      return { ok: true } as never;
-    }),
-  };
-  return { rpc, calls };
+function open(): { tab: Tab; win: Window & typeof globalThis; bridge: ReturnType<typeof install> } {
+  const tab = omni.openTab({ globals: { MediaRecorder: FakeNativeRecorder, fetch: nativeFetch } });
+  return { tab, win: tab.win, bridge: install(tab) };
 }
+const install = (tab: Tab, outbox: Outbox = tab.outbox) => installComposerBridge({ win: tab.win, rpc: tab.rpc, outbox });
 
-function makeWindow(nativeFetch: typeof fetch) {
-  return { MediaRecorder: FakeNativeRecorder, fetch: nativeFetch, location: { origin: "https://bb.local" } } as unknown as Window & typeof globalThis;
+/** bb records for a while and keeps the slices, as its hook does. */
+async function speak(win: Window & typeof globalThis, ms: number, o: { seed?: number; timeslice?: number } = {}) {
+  const Recorder = win.MediaRecorder as unknown as typeof FakeNativeRecorder;
+  const recorder = new Recorder(stream(), { mimeType: "audio/webm" });
+  const chunks: Uint8Array<ArrayBuffer>[] = [];
+  recorder.start(o.timeslice ?? 250);
+  for (let at = 0; at < ms; at += 250) {
+    chunks.push(noise(2000, (o.seed ?? 1) * 1000 + at));
+    recorder.emit(chunks.at(-1)!);
+    await advance(250);
+  }
+  return { recorder, file: () => new File(chunks, "recording.webm", { type: "audio/webm" }), hash: () => sha(Buffer.concat(chunks)) };
 }
+const post = (win: Window & typeof globalThis, file: File, signal?: AbortSignal) => {
+  const form = new FormData();
+  form.set("file", file);
+  return win.fetch(BB_VOICE_PATH, { method: "POST", body: form, ...(signal === undefined ? {} : { signal }) });
+};
 
-describe("installComposerBridge", () => {
-  it("streams bb's own recorder through the plugin and answers bb's fetch with the text", async () => {
-    const nativeFetch = vi.fn(async () => new Response("native"));
-    const win = makeWindow(nativeFetch as unknown as typeof fetch);
-    const { rpc, calls } = fakeRpc();
-    const bridge = installComposerBridge({ win, rpc });
+describe("bb's composer", () => {
+  it("records into the outbox and gets its text back from its own request", async () => {
+    const { win, bridge } = open();
     expect(bridge.NativeMediaRecorder).toBe(FakeNativeRecorder);
-
-    // bb creates its recorder exactly like before…
-    const Recorder = win.MediaRecorder as unknown as typeof FakeNativeRecorder;
-    expect(Recorder.isTypeSupported("audio/webm")).toBe(true);
-    const recorder = new Recorder(audioStream, { mimeType: "audio/webm" });
-    recorder.start();
-    recorder.emit("one");
-    await vi.waitFor(() => expect(calls.filter((c) => c.method === "rec_append")).toHaveLength(1));
+    const { recorder, file, hash } = await speak(win, 3000);
+    expect(await omni.clips()).toMatchObject([{ status: "recording", surface: "composer", audioBytes: 24_000 }]);
     recorder.stop();
-    await vi.waitFor(() => expect(calls.filter((c) => c.method === "rec_append")).toHaveLength(2));
-    expect(calls[0]).toMatchObject({ method: "rec_start", input: { surface: "composer", mime: "audio/webm" } });
-
-    // …and posts the clip to bb's endpoint, which now resolves through our session.
-    const form = new FormData();
-    form.set("file", new File(["one", "tail"], "recording.webm", { type: "audio/webm" }));
-    const response = await win.fetch(`https://bb.local${BB_VOICE_PATH}`, { method: "POST", body: form });
+    const response = await post(win, file());
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ text: "From the composer." });
-    expect(calls.map((c) => c.method)).toEqual(["rec_start", "rec_append", "rec_append", "rec_finish", "rec_result"]);
+    expect(await response.json()).toEqual({ text: "24000 bytes" });
+    const [clip] = await omni.clips();
+    expect(sha(omni.stored(clip!.id))).toBe(hash());
     expect(nativeFetch).not.toHaveBeenCalled();
+    // It reached the user: not offered again.
+    await advance(10_000);
+    expect(await omni.offers()).toEqual([]);
 
-    // Everything else still goes to the real fetch.
     await win.fetch("https://bb.local/api/v1/threads", { method: "GET" });
-    expect(nativeFetch).toHaveBeenCalledTimes(1);
+    await win.fetch(BB_VOICE_PATH, { method: "GET" });
+    expect(nativeFetch).toHaveBeenCalledTimes(2);
     bridge.uninstall();
     expect(win.MediaRecorder).toBe(FakeNativeRecorder);
+    expect(win.fetch).toBe(nativeFetch);
   });
 
-  it("discards a bb recording nobody asks about after it stops (bb cancelled it or it was too short)", async () => {
-    const win = makeWindow(vi.fn() as unknown as typeof fetch);
-    const { rpc, calls } = fakeRpc();
-    installComposerBridge({ win, rpc, claimTimeoutMs: 20 });
-    const Recorder = win.MediaRecorder as unknown as typeof FakeNativeRecorder;
-    const recorder = new Recorder(audioStream, { mimeType: "audio/webm" });
-    recorder.start();
-    recorder.emit("one");
+  it("X while recording keeps the audio for a week, but only what bb's composer recorded", async () => {
+    const { win } = open();
+    (await speak(win, 3000)).recorder.stop();
+    await advance(4000);
+    expect(await omni.clips()).toMatchObject([{ status: "kept", endReason: "cancelled", audioBytes: 24_000 }]);
+    (await speak(win, 3000, { seed: 2, timeslice: 1000 })).recorder.stop(); // somebody else's recorder
+    await advance(4000);
+    expect(await omni.clips()).toHaveLength(1);
+  });
+
+  it("without a network it says where the recording is; Retry later brings the text, and omni has it once", async () => {
+    const { tab, win } = open();
+    const { recorder, file, hash } = await speak(win, 3000);
+    tab.offline();
     recorder.stop();
-    await vi.waitFor(() => expect(calls.map((c) => c.method)).toContain("rec_cancel"));
-    expect(calls.map((c) => c.method)).not.toContain("rec_finish");
+    const failed = post(win, file());
+    await advance(3000);
+    expect((await failed).status).toBe(502);
+    expect(await (await failed).json()).toEqual({ code: "transcription_failed", message: "Audio saved here. It uploads by itself when the connection is back." });
+    tab.online();
+    await advance(1000);
+    expect(await (await post(win, file())).json()).toEqual({ text: "24000 bytes" });
+    const clips = await omni.clips();
+    expect(clips).toHaveLength(1);
+    expect(sha(omni.stored(clips[0]!.id))).toBe(hash());
   });
 
-  it("sends the whole file when no bridged recorder matches, and shapes failures like bb's errors", async () => {
-    const nativeFetch = vi.fn(async () => new Response("native"));
-    const win = makeWindow(nativeFetch as unknown as typeof fetch);
-    const { rpc, calls } = fakeRpc({ rec_result: [{ status: "failed", id: 3, message: "Speech recognition failed: router down" }] });
-    installComposerBridge({ win, rpc });
-    const form = new FormData();
-    form.set("file", new File(["whole"], "recording.webm", { type: "audio/webm" }));
-    const response = await win.fetch(BB_VOICE_PATH, { method: "POST", body: form });
-    // The whole file rides on Stop itself.
-    expect(calls.map((c) => c.method)).toEqual(["rec_start", "rec_finish", "rec_result"]);
-    expect(calls[1]!.input).toMatchObject({ appends: 0, tail: btoa("whole"), wait: true });
+  it("a failed transcription names the reason and where the audio is; Retry transcribes again", async () => {
+    omni.engine.failure = "ElevenLabs is down.";
+    const { win } = open();
+    const { recorder, file } = await speak(win, 3000);
+    recorder.stop();
+    const response = await post(win, file());
     expect(response.status).toBe(502);
-    expect(await response.json()).toEqual({ error: { code: "transcription_failed", message: "Speech recognition failed: router down — saved in History, retry from the Voice panel." } });
+    expect(await response.json()).toEqual({ code: "transcription_failed", message: "Audio saved. ElevenLabs is down." });
+    omni.engine.failure = null;
+    expect(await (await post(win, file())).json()).toEqual({ text: "24000 bytes" });
+    expect(await omni.clips()).toHaveLength(1);
   });
 
-  it("leaves video recorders and non-voice requests alone", async () => {
-    const nativeFetch = vi.fn(async () => new Response("native"));
-    const win = makeWindow(nativeFetch as unknown as typeof fetch);
-    const { rpc, calls } = fakeRpc();
-    installComposerBridge({ win, rpc });
+  it("Retry after a page reload finds the recording by its audio, without sending it twice", async () => {
+    const first = open();
+    const { file } = await speak(first.win, 3000);
+    first.tab.kill();
+    const { win } = open();
+    expect(await (await post(win, file())).json()).toEqual({ text: "24000 bytes" });
+    await advance(5000);
+    expect(await omni.clips()).toHaveLength(1);
+  });
+
+  it("a plugin reload in the middle of a sentence costs nothing", async () => {
+    const { tab, win, bridge } = open();
+    const { recorder, file, hash } = await speak(win, 2000);
+    bridge.uninstall();
+    install(tab, tab.newOutbox());
+    const last = noise(2000, 99);
+    recorder.emit(last);
+    recorder.stop();
+    const whole = new File([file(), last], "recording.webm", { type: "audio/webm" });
+    expect(await (await post(win, whole)).json()).toEqual({ text: "18000 bytes" });
+    const clips = await omni.clips();
+    expect(clips).toHaveLength(1);
+    expect(hash()).not.toBe(sha(omni.stored(clips[0]!.id)));
+    expect(sha(omni.stored(clips[0]!.id))).toBe(sha(new Uint8Array(await whole.arrayBuffer())));
+  });
+
+  it("X while the text is being made ends bb's request and nothing else", async () => {
+    omni.engine.delayMs = 5000;
+    const { win } = open();
+    const { recorder, file } = await speak(win, 3000);
+    recorder.stop();
+    const x = new AbortController();
+    const pending = post(win, file(), x.signal).catch((error: unknown) => error);
+    await settle();
+    x.abort();
+    expect(await pending).toMatchObject({ name: "AbortError" });
+    await advance(20_000);
+    expect(await omni.clips()).toMatchObject([{ status: "done", saved: true }]);
+    expect(await omni.offers()).toEqual([]);
+  });
+
+  it("video recorders are none of its business", async () => {
+    const { win } = open();
     const Recorder = win.MediaRecorder as unknown as typeof FakeNativeRecorder;
-    const screen = new Recorder({ getAudioTracks: () => [{}], getVideoTracks: () => [{}], getTracks: () => [] } as unknown as MediaStream);
-    screen.start();
-    screen.emit("frame");
+    const screen = new Recorder(stream(true));
+    screen.start(250);
+    screen.emit(noise(100, 1));
     screen.stop();
-    await new Promise((r) => setTimeout(r, 0));
-    expect(calls).toHaveLength(0);
-    await win.fetch(BB_VOICE_PATH, { method: "GET" });
-    expect(nativeFetch).toHaveBeenCalledTimes(1);
-  });
-
-  it("rethrows an abort so bb goes idle while the server keeps transcribing", async () => {
-    const win = makeWindow(vi.fn() as unknown as typeof fetch);
-    const controller = new AbortController();
-    const { rpc } = fakeRpc({ rec_result: [new Promise(() => {})] });
-    installComposerBridge({ win, rpc });
-    const form = new FormData();
-    form.set("file", new File(["x"], "recording.webm", { type: "audio/webm" }));
-    const pending = win.fetch(BB_VOICE_PATH, { method: "POST", body: form, signal: controller.signal });
-    await new Promise((r) => setTimeout(r, 0));
-    controller.abort();
-    await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+    await advance(5000);
+    expect(omni.line.log).toHaveLength(0);
   });
 });

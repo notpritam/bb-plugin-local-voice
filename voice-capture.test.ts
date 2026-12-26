@@ -1,7 +1,7 @@
-// @vitest-environment jsdom
-import { describe, expect, it, vi } from "vitest";
-import { TranscriptionFailed, type RpcTransport } from "./rec-client";
-import { createStreamingRecorder, describeFailure, isVoiceSupported, pickMimeType } from "./voice-capture";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { advance, createOmni, noise, settle, sha, type Omni } from "./device.testkit";
+import { TranscriptionFailed } from "./rec-client";
+import { createStreamingRecorder, describeDockFailure, isVoiceSupported, pickMimeType, retryRecording } from "./voice-capture";
 
 describe("pickMimeType", () => {
   it("returns the first supported type in preference order", () => {
@@ -21,111 +21,121 @@ describe("isVoiceSupported", () => {
   });
 });
 
-describe("describeFailure", () => {
-  it("offers the click-to-retry when the clip was kept, points at History otherwise, passes other errors through", () => {
-    expect(describeFailure(new TranscriptionFailed("Router down", 4))).toBe("Router down — click the mic (or Ctrl+Shift+Space) to retry.");
-    expect(describeFailure(new TranscriptionFailed("Router down", null))).toBe("Router down — saved in History, retry from the Voice panel.");
-    expect(describeFailure(new Error("mic broke"))).toBe("mic broke");
-    expect(describeFailure("?")).toBe("Voice transcription failed");
+describe("describeDockFailure", () => {
+  it("offers a retry only when there is a recording to retry", () => {
+    expect(describeDockFailure(new TranscriptionFailed("Both engines are down.", 4))).toBe("Audio saved. Both engines are down. Click to try again.");
+    expect(describeDockFailure(new TranscriptionFailed("Nothing was recorded.", null))).toBe("Nothing was recorded.");
+    expect(describeDockFailure("?")).toBe("Voice transcription failed.");
   });
 });
 
-/** A MediaRecorder stand-in that emits one slice per `tick()` and a final one on stop. */
+/** A MediaRecorder stand-in: the test hands it the slices. */
 class FakeMediaRecorder {
   static isTypeSupported = (m: string) => m === "audio/webm";
-  static instances: FakeMediaRecorder[] = [];
+  static last: FakeMediaRecorder;
+  static broken = false;
   state: "inactive" | "recording" = "inactive";
   mimeType: string;
   ondataavailable: ((e: { data: Blob }) => void) | null = null;
   onstop: (() => void) | null = null;
-  onerror: (() => void) | null = null;
   timeslice: number | undefined;
   constructor(
     readonly stream: MediaStream,
     options?: { mimeType?: string },
   ) {
     this.mimeType = options?.mimeType ?? "";
-    FakeMediaRecorder.instances.push(this);
+    FakeMediaRecorder.last = this;
   }
   start(timeslice?: number) {
+    if (FakeMediaRecorder.broken) throw new Error("NotSupportedError");
     this.state = "recording";
     this.timeslice = timeslice;
   }
-  tick(bytes = "abc") {
-    this.ondataavailable?.({ data: new Blob([bytes], { type: this.mimeType }) });
+  emit(data: Uint8Array<ArrayBuffer>) {
+    this.ondataavailable?.({ data: new Blob([data]) });
   }
   stop() {
     this.state = "inactive";
-    this.tick("tail");
+    this.emit(noise(100, 1));
     this.onstop?.();
   }
 }
 
-function fakeRpc(results: Record<string, unknown[]> = {}) {
-  const calls: { method: string; input: unknown }[] = [];
-  const rpc: RpcTransport = {
-    call: vi.fn(async (method: string, input: unknown) => {
-      calls.push({ method, input });
-      const queue = results[method];
-      if (queue !== undefined && queue.length > 0) return queue.shift() as never;
-      if (method === "rec_result") return { status: "done", id: 7, text: "Hello there." } as never;
-      return { ok: true } as never;
-    }),
+describe("the dock's recorder", () => {
+  let omni: Omni;
+  let track: { stop: ReturnType<typeof vi.fn> };
+  beforeEach(async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date"] });
+    omni = await createOmni();
+    track = { stop: vi.fn() };
+    FakeMediaRecorder.broken = false;
+  });
+  afterEach(async () => {
+    await omni.close();
+    vi.useRealTimers();
+  });
+  const record = () => {
+    const tab = omni.openTab();
+    const stream = { getTracks: () => [track] } as unknown as MediaStream;
+    return createStreamingRecorder({ rpc: tab.rpc, outbox: tab.outbox, Recorder: FakeMediaRecorder as unknown as typeof MediaRecorder, getUserMedia: async () => stream });
   };
-  return { rpc, calls };
-}
+  async function speak() {
+    const parts = [noise(3000, 2), noise(3000, 3)];
+    for (const part of parts) {
+      FakeMediaRecorder.last.emit(part);
+      await advance(1000);
+    }
+    return Buffer.concat([...parts, noise(100, 1)]);
+  }
 
-const stream = { getTracks: () => [{ stop: vi.fn() }], getAudioTracks: () => [{}], getVideoTracks: () => [] } as unknown as MediaStream;
-
-describe("createStreamingRecorder", () => {
-  it("streams slices as they land, finishes, and resolves the text", async () => {
-    FakeMediaRecorder.instances = [];
-    const { rpc, calls } = fakeRpc();
-    const recorder = await createStreamingRecorder({ rpc, getUserMedia: async () => stream, MediaRecorderImpl: FakeMediaRecorder as unknown as typeof MediaRecorder });
-    const media = FakeMediaRecorder.instances[0]!;
-    expect(media.timeslice).toBe(1000);
-    expect(media.mimeType).toBe("audio/webm");
-    media.tick("one");
-    await vi.waitFor(() => expect(calls.filter((c) => c.method === "rec_append")).toHaveLength(1));
-    media.tick("two");
-    await vi.waitFor(() => expect(calls.filter((c) => c.method === "rec_append")).toHaveLength(2));
-    const text = await recorder.stop(new AbortController().signal);
-    expect(text).toBe("Hello there.");
-    // Stop does not wait for the last slice's append: it tells the server to expect three.
-    await vi.waitFor(() => expect(calls.map((c) => c.method)).toEqual(["rec_start", "rec_append", "rec_append", "rec_finish", "rec_result", "rec_append"]));
-    expect(calls[0]!.input).toMatchObject({ surface: "field", mime: "audio/webm" });
-    expect((calls[1]!.input as { seq: number; data: string })).toMatchObject({ seq: 0, data: btoa("one") });
-    expect(calls[3]!.input).toEqual({ uid: expect.any(String), appends: 3, wait: true });
-    expect((calls[5]!.input as { data: string }).data).toBe(btoa("tail"));
+  it("sends slices as they are made, and the text is offered again until it was used", async () => {
+    const recorder = await record();
+    expect(FakeMediaRecorder.last).toMatchObject({ timeslice: 250, mimeType: "audio/webm" });
+    const audio = await speak();
+    expect(await omni.clips()).toMatchObject([{ surface: "field", status: "recording", audioBytes: 6000 }]);
+    const { text, used } = await recorder.stop();
+    expect(text).toBe("6100 bytes");
+    expect(track.stop).toHaveBeenCalled();
+    const [clip] = await omni.clips();
+    expect(sha(omni.stored(clip!.id))).toBe(sha(audio));
+    await advance(10_000);
+    expect(await omni.offers()).toMatchObject([{ text: "6100 bytes" }]);
+    used();
+    await settle();
+    expect(await omni.offers()).toEqual([]);
   });
 
-  it("falls back to sending the whole clip when the start call failed", async () => {
-    FakeMediaRecorder.instances = [];
-    const { rpc, calls } = fakeRpc({ rec_start: [Promise.reject(new Error("offline"))] });
-    const recorder = await createStreamingRecorder({ rpc, getUserMedia: async () => stream, MediaRecorderImpl: FakeMediaRecorder as unknown as typeof MediaRecorder });
-    const media = FakeMediaRecorder.instances[0]!;
-    media.tick("one");
-    media.tick("two");
-    await expect(recorder.stop(new AbortController().signal)).resolves.toBe("Hello there.");
-    const methods = calls.map((c) => c.method);
-    expect(methods).toEqual(["rec_start", "rec_transcribe", "rec_result"]);
-    expect((calls[1]!.input as { data: string }).data).toBe(btoa("onetwotail"));
+  it("a failed transcription carries the recording, and a retry gets the text", async () => {
+    omni.engine.failure = "Both engines are down.";
+    const recorder = await record();
+    await speak();
+    const [clip] = await omni.clips();
+    await expect(recorder.stop()).rejects.toMatchObject({ name: "TranscriptionFailed", message: "Both engines are down.", clipId: clip!.id });
+    omni.engine.failure = null;
+    expect((await retryRecording({ call: omni.call as never }, clip!.id)).text).toBe("6100 bytes");
   });
 
-  it("rejects a failed transcription with the reason and the kept clip's id", async () => {
-    FakeMediaRecorder.instances = [];
-    const { rpc } = fakeRpc({ rec_result: [{ status: "failed", id: 3, message: "Speech recognition failed: router down" }] });
-    const recorder = await createStreamingRecorder({ rpc, getUserMedia: async () => stream, MediaRecorderImpl: FakeMediaRecorder as unknown as typeof MediaRecorder });
-    await expect(recorder.stop(new AbortController().signal)).rejects.toMatchObject({ name: "TranscriptionFailed", message: "Speech recognition failed: router down", clipId: 3 });
+  it("leaving in the middle keeps the recording and has it transcribed", async () => {
+    const recorder = await record();
+    await speak();
+    recorder.leave();
+    await advance(1000);
+    expect(track.stop).toHaveBeenCalled();
+    expect(await omni.clips()).toMatchObject([{ status: "done", saved: true, text: "6100 bytes" }]);
   });
 
-  it("cancel stops the tracks and discards the server row", async () => {
-    FakeMediaRecorder.instances = [];
-    const tracks = [{ stop: vi.fn() }];
-    const { rpc, calls } = fakeRpc();
-    const recorder = await createStreamingRecorder({ rpc, getUserMedia: async () => ({ ...stream, getTracks: () => tracks }) as unknown as MediaStream, MediaRecorderImpl: FakeMediaRecorder as unknown as typeof MediaRecorder });
+  it("cancelling a slip of the finger leaves nothing", async () => {
+    const recorder = await record();
     recorder.cancel();
-    expect(tracks[0]!.stop).toHaveBeenCalled();
-    await vi.waitFor(() => expect(calls.map((c) => c.method)).toEqual(["rec_start", "rec_cancel"]));
+    await advance(500);
+    expect(track.stop).toHaveBeenCalled();
+    expect(await omni.clips()).toEqual([]);
+  });
+
+  it("lets go of the microphone when the recorder does not start", async () => {
+    FakeMediaRecorder.broken = true;
+    await expect(record()).rejects.toThrow("NotSupportedError");
+    expect(track.stop).toHaveBeenCalled();
+    expect(await omni.clips()).toEqual([]);
   });
 });

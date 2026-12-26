@@ -21,7 +21,7 @@ afterEach(async () => {
 
 function deps(run: Runner, overrides: Partial<Parameters<typeof transcribeAudio>[1]> = {}) {
   return {
-    config: { modelsDir, threads: 4, translate: true, polish: true, sttModel: "scribe_v2", formatModel: "haiku", claudeProxy: null },
+    config: { modelsDir, threads: 4, translate: true, polish: true, sttModel: "scribe_v2", formatModel: "haiku" },
     apiKey: "k-test",
     homeDir: root,
     tempRoot: path.join(root, "tmp"),
@@ -96,7 +96,7 @@ describe("transcribeAudio", () => {
     const run = vi.fn<Runner>(async () => ok("x"));
     const result = await transcribeAudio(
       request(),
-      deps(run, { config: { modelsDir: "~/home-models", threads: 1, translate: false, polish: true, sttModel: "scribe_v2", formatModel: "haiku", claudeProxy: null } }),
+      deps(run, { config: { modelsDir: "~/home-models", threads: 1, translate: false, polish: true, sttModel: "scribe_v2", formatModel: "haiku" } }),
     );
     expect(result.ok).toBe(true);
     expect(run.mock.calls[1]![1]).toContain(path.join(root, "home-models", "ggml-small.bin"));

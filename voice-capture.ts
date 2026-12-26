@@ -1,11 +1,12 @@
-// Browser-side adapters for the dock: microphone capture that streams its
-// slices to the plugin while recording.
-import { RecordingUpload, TranscriptionFailed, type RpcTransport, type Surface } from "./rec-client";
-import type { Recorder } from "./voice-dock";
+// The microphone in the browser: its slices go straight into the outbox while
+// the user speaks.
+import type { Outbox, Recording } from "./outbox";
+import { TranscriptionFailed, markSeen, textOrRetry, type Outcome, type RpcTransport, type Surface } from "./rec-client";
+import type { Dictation, Recorder } from "./voice-dock";
 
 export const MIME_PREFERENCE = ["audio/webm", "audio/mp4", "audio/ogg"] as const;
-/** MediaRecorder hands over a slice this often; each goes straight to the server. */
-export const SLICE_MS = 1000;
+/** The recorder hands over a slice this often: the most a crash can take. bb's composer uses the same. */
+export const SLICE_MS = 250;
 
 export function pickMimeType(isSupported: (mimeType: string) => boolean): string | null {
   for (const mimeType of MIME_PREFERENCE) if (isSupported(mimeType)) return mimeType;
@@ -21,61 +22,73 @@ export function isVoiceSupported(win: Window = window): boolean {
   );
 }
 
-/** What a transcription failure says on the dock: the audio is safe, the retry is a click away. */
-export function describeFailure(error: unknown): string {
-  if (error instanceof TranscriptionFailed) {
-    return error.clipId === null ? `${error.message} — saved in History, retry from the Voice panel.` : `${error.message} — click the mic (or Ctrl+Shift+Space) to retry.`;
+/** What a failure says on the dock. The audio is safe in every case; only a failed transcription has something to retry. */
+export function describeDockFailure(error: unknown): string {
+  if (error instanceof TranscriptionFailed && error.clipId !== null) return `Audio saved. ${error.message} Click to try again.`;
+  return error instanceof Error && error.message !== "" ? error.message : "Voice transcription failed.";
+}
+
+export interface MicrophoneRecording {
+  recording: Recording;
+  /** Stop, and let go of the microphone. Resolves when every slice is in the recording. */
+  halt(): Promise<void>;
+}
+
+/** Record a microphone stream into the outbox. The stream is closed when this fails, and by `halt`. */
+export function recordMicrophone(o: { stream: MediaStream; Recorder: typeof MediaRecorder; mime: string | null; surface: Surface; outbox: Outbox }): MicrophoneRecording {
+  const close = () => {
+    for (const track of o.stream.getTracks()) track.stop();
+  };
+  let recorder: MediaRecorder;
+  try {
+    recorder = o.mime === null ? new o.Recorder(o.stream) : new o.Recorder(o.stream, { mimeType: o.mime });
+    recorder.start(SLICE_MS);
+  } catch (error) {
+    close();
+    throw error;
   }
-  return error instanceof Error && error.message !== "" ? error.message : "Voice transcription failed";
+  const recording = o.outbox.record(o.surface, recorder.mimeType || o.mime || "audio/webm");
+  recorder.ondataavailable = (event) => recording.append(event.data);
+  // A recorder also stops by itself, after an error or with its microphone; what it heard until then counts.
+  const stopped = new Promise<void>((resolve) => (recorder.onstop = () => resolve()));
+  return {
+    recording,
+    async halt() {
+      if (recorder.state !== "inactive") recorder.stop();
+      await stopped;
+      close();
+      recording.stop();
+      await recording.read;
+    },
+  };
+}
+
+function dictation(rpc: RpcTransport, { id, text }: Outcome): Dictation {
+  return { text, used: () => void markSeen(rpc, id) };
 }
 
 export interface CaptureDeps {
   rpc: RpcTransport;
-  surface?: Surface;
+  outbox: Outbox;
+  Recorder: typeof MediaRecorder;
   getUserMedia?: (constraints: MediaStreamConstraints) => Promise<MediaStream>;
-  MediaRecorderImpl?: typeof MediaRecorder;
 }
 
-export async function createStreamingRecorder(deps: CaptureDeps): Promise<Recorder> {
-  const getUserMedia = deps.getUserMedia ?? ((c) => navigator.mediaDevices.getUserMedia(c));
-  const Impl = deps.MediaRecorderImpl ?? MediaRecorder;
+/** The dock's recorder. */
+export async function createStreamingRecorder({ rpc, outbox, Recorder: Impl, getUserMedia = (c) => navigator.mediaDevices.getUserMedia(c) }: CaptureDeps): Promise<Recorder> {
   const stream = await getUserMedia({ audio: true });
-  const mimeType = pickMimeType((candidate) => Impl.isTypeSupported(candidate));
-  const recorder = mimeType === null ? new Impl(stream) : new Impl(stream, { mimeType });
-  const upload = new RecordingUpload(deps.rpc, deps.surface ?? "field", recorder.mimeType || mimeType || "audio/webm");
-  recorder.ondataavailable = (event) => upload.append(event.data);
-  const stopTracks = () => {
-    for (const track of stream.getTracks()) track.stop();
-  };
-  const stopped = new Promise<void>((resolve, reject) => {
-    recorder.onstop = () => {
-      stopTracks();
-      upload.markStopped();
-      resolve();
-    };
-    recorder.onerror = () => {
-      stopTracks();
-      reject(new Error("Voice recording failed"));
-    };
-  });
-  recorder.start(SLICE_MS);
+  const { recording, halt } = recordMicrophone({ stream, Recorder: Impl, mime: pickMimeType((m) => Impl.isTypeSupported(m)), surface: "field", outbox });
   return {
-    stop: async (signal) => {
-      recorder.stop();
-      await stopped;
-      // A TranscriptionFailed carries the clip id, which lets the dock offer a retry on the spot.
-      return (await upload.finish(signal)).text;
+    async stop() {
+      await halt();
+      return dictation(rpc, await recording.finish());
     },
-    cancel: () => {
-      recorder.onstop = null;
-      recorder.ondataavailable = null;
-      try {
-        if (recorder.state !== "inactive") recorder.stop();
-      } catch {
-        // already stopped
-      }
-      stopTracks();
-      upload.cancel();
-    },
+    cancel: () => void halt().then(() => recording.discard()),
+    leave: () => void halt().then(() => recording.close()),
   };
+}
+
+/** The dock's retry of a recording the server has. */
+export async function retryRecording(rpc: RpcTransport, clipId: number): Promise<Dictation> {
+  return dictation(rpc, await textOrRetry(rpc, clipId, null));
 }

@@ -1,25 +1,24 @@
 // bb's own composer mic records with MediaRecorder and POSTs the clip to
-// `/api/v1/system/voice-transcription`, which bb bounds at 10 s per attempt
-// and drops on failure. This bridge, installed by the content script, wraps
-// both so the composer's clips take the plugin's path instead: slices stream
-// to the server while the user speaks, nothing times out, and every clip is
-// kept for retry. bb's UI is untouched; only the transport changes.
-import { RecordingUpload, TranscriptionFailed, type RpcTransport } from "./rec-client";
+// `/api/v1/system/voice-transcription`, which bb bounds at 10 s per attempt.
+// This bridge, installed by the content script, wraps both: the recorder's
+// slices go into the outbox while the user speaks, and bb's request is answered
+// with the text of the recording it is about. bb's UI is untouched.
+import type { Outbox, Recording } from "./outbox";
+import { TranscriptionFailed, isAbort, markSeen, type RpcTransport } from "./rec-client";
+import { SLICE_MS } from "./voice-capture";
 
 export const BB_VOICE_PATH = "/api/v1/system/voice-transcription";
-/** A recorder that stopped longer ago than this is not the one bb is asking about. */
-const CLAIM_WINDOW_MS = 60_000;
+/** bb posts its clip right after the recorder stops; one it has not asked about by then was cancelled. */
+export const CLAIM_MS = 3000;
 
 export interface BridgeDeps {
   win: Window & typeof globalThis;
   rpc: RpcTransport;
-  now?: () => number;
-  /** bb posts its clip right after the recorder stops; a recording nobody asked about by then was cancelled (or too short) and is discarded. */
-  claimTimeoutMs?: number;
+  outbox: Outbox;
 }
 
 export interface ComposerBridge {
-  /** The window's original MediaRecorder — the dock records with this one, so it never bridges itself. */
+  /** The window's original MediaRecorder: the dock and the phone recorder use this one, so they are not bridged themselves. */
   NativeMediaRecorder: typeof MediaRecorder;
   uninstall(): void;
 }
@@ -46,75 +45,59 @@ function formFile(init: RequestInit | undefined): File | null {
   return file instanceof File ? file : null;
 }
 
-export function installComposerBridge(deps: BridgeDeps): ComposerBridge {
-  const { win, rpc } = deps;
-  const now = deps.now ?? (() => Date.now());
-  const claimTimeoutMs = deps.claimTimeoutMs ?? 3000;
+/** What bb's composer shows after "Voice input failed ·". A phone has room for about 18 characters of it, so the first words say that the audio is safe. */
+export function describeFailure(error: unknown): string {
+  if (error instanceof TranscriptionFailed && error.clipId !== null) return `Audio saved. ${error.message}`;
+  return error instanceof Error && error.message !== "" ? error.message : "Voice transcription failed.";
+}
+
+export function installComposerBridge({ win, rpc, outbox }: BridgeDeps): ComposerBridge {
   const NativeRecorder = win.MediaRecorder;
   const nativeFetch = win.fetch;
-  /** Uploads in flight for bb's recorders, newest last; claimed by the matching fetch. */
-  const uploads: RecordingUpload[] = [];
-  const discard = (upload: RecordingUpload) => {
-    const i = uploads.indexOf(upload);
-    if (i >= 0) uploads.splice(i, 1);
-    upload.cancel();
-  };
 
   class BridgedMediaRecorder extends NativeRecorder {
+    private bbs = false;
+
     constructor(stream: MediaStream, options?: MediaRecorderOptions) {
       super(stream, options);
       if (!isAudioOnly(stream)) return;
-      let upload: RecordingUpload | null = null;
+      let recording: Recording | null = null;
       this.addEventListener("start", () => {
-        upload = new RecordingUpload(rpc, "composer", this.mimeType || options?.mimeType || "audio/webm", { now });
-        uploads.push(upload);
-        if (uploads.length > 4) uploads.shift()?.cancel();
+        recording = outbox.record("composer", this.mimeType || options?.mimeType || "audio/webm");
       });
-      this.addEventListener("dataavailable", (event) => upload?.append((event as BlobEvent).data));
+      this.addEventListener("dataavailable", (event) => recording?.append((event as BlobEvent).data));
       this.addEventListener("stop", () => {
-        const current = upload;
-        if (current === null) return;
-        current.markStopped(now());
-        setTimeout(() => {
-          if (uploads.includes(current)) discard(current);
-        }, claimTimeoutMs);
+        recording?.stop();
+        // Only what bb's composer recorded is worth keeping when nobody asks for its text.
+        recording?.expectClaim(CLAIM_MS, this.bbs ? "keep" : "drop");
       });
+    }
+
+    override start(timeslice?: number): void {
+      this.bbs = timeslice === SLICE_MS;
+      super.start(timeslice);
     }
   }
-
-  const claim = (): RecordingUpload | null => {
-    for (let i = uploads.length - 1; i >= 0; i -= 1) {
-      const candidate = uploads[i]!;
-      const stoppedAt = candidate.stoppedAtMs;
-      if (stoppedAt !== null && now() - stoppedAt < CLAIM_WINDOW_MS) {
-        uploads.splice(i, 1);
-        return candidate;
-      }
-    }
-    return null;
-  };
 
   const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
 
   const bridgedFetch: typeof fetch = async (input, init) => {
-    if (!isBbVoiceRequest(input, init, win.location.origin)) return nativeFetch.call(win, input, init);
+    const file = isBbVoiceRequest(input, init, win.location.origin) ? formFile(init) : null;
+    if (file === null) return nativeFetch.call(win, input, init);
     const signal = init?.signal ?? undefined;
     try {
-      let upload = claim();
-      if (upload === null) {
-        // The recorder was not ours (or the wrap missed); send the whole file down our path instead.
-        const file = formFile(init);
-        if (file === null) return nativeFetch.call(win, input, init);
-        upload = new RecordingUpload(rpc, "composer", file.type || "audio/webm", { now });
-        upload.append(file);
-        upload.markStopped(now());
-      }
-      const outcome = await upload.finish(signal);
-      return json(200, { text: outcome.text });
+      const recording = await outbox.claim(file.size);
+      // Not one of ours: an older recording, or a recorder that was running before the bridge.
+      const { id, text } =
+        recording === null
+          ? await outbox.transcribe({ data: new Uint8Array(await file.arrayBuffer()), mime: file.type || "audio/webm", surface: "composer" }, signal)
+          : await recording.finish(signal);
+      void markSeen(rpc, id);
+      return json(200, { text });
     } catch (error) {
-      if (error instanceof Error && error.name === "AbortError") throw error;
-      const message = error instanceof TranscriptionFailed ? `${error.message} — saved in History, retry from the Voice panel.` : error instanceof Error ? error.message : String(error);
-      return json(502, { error: { code: "transcription_failed", message } });
+      if (isAbort(error)) throw error;
+      // The shape of bb's own errors: anything else is shown to the user as it is, braces and all.
+      return json(502, { code: "transcription_failed", message: describeFailure(error) });
     }
   };
 
@@ -127,10 +110,10 @@ export function installComposerBridge(deps: BridgeDeps): ComposerBridge {
   }
   return {
     NativeMediaRecorder: NativeRecorder,
+    // Recordings under way carry on: they feed the outbox, not the bridge.
     uninstall: () => {
       if (win.MediaRecorder === BridgedMediaRecorder) win.MediaRecorder = NativeRecorder;
       if (win.fetch === bridgedFetch) win.fetch = nativeFetch;
-      for (const upload of uploads.splice(0)) if (!upload.stopped) upload.cancel();
     },
   };
 }

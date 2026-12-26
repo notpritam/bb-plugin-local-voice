@@ -11,11 +11,15 @@ vi.mock("./transcribe", async (importOriginal) => {
 });
 
 // Never a real Claude account in tests: the one-shot call and the warm formatter are fakes.
-const askClaude = vi.fn<(rt: unknown, o: { model: string; system: string; prompt: string }) => Promise<string | null>>();
+const askClaude = vi.fn<(rt: unknown, o: { model: string; route: unknown; system: string; prompt: string }) => Promise<string | null>>();
 const warm = vi.fn();
+let onOutcome: ((problem: { message: string; cause: string } | null) => void) | undefined;
 vi.mock("./formatter", async (importOriginal) => {
   const original = await importOriginal<typeof import("./formatter")>();
   class FakeFormatter {
+    constructor(o: { onOutcome?: typeof onOutcome }) {
+      onOutcome = o.onOutcome;
+    }
     warm = warm;
     format = vi.fn(async () => null);
     dispose = vi.fn();
@@ -24,14 +28,17 @@ vi.mock("./formatter", async (importOriginal) => {
 });
 
 const fakeAsr = vi.fn(async (_wav: Buffer) => ({ language: "Hindi", text: "नमस्ते" }));
+const sessionOptions = vi.fn<(config: { sttModel: string; engines: string[] }, o: { live: boolean; onStage?: (engine: "scribe" | "whisper", why: string | null) => void }) => void>();
 const fakePolish = vi.fn(async (_text: string, translate: boolean) => (translate ? "Hello." : "नमस्ते।"));
 vi.mock("./recording", async (importOriginal) => {
   const original = await importOriginal<typeof import("./recording")>();
   const { RecordingSession } = await import("./stream");
   return {
     ...original,
-    createSession: (config: { polish: boolean; translate: boolean }, o: { streaming: boolean }) =>
-      new RecordingSession({ decode: async (bytes: Buffer) => bytes, asr: fakeAsr, polish: config.polish ? fakePolish : null, translate: config.translate, polishMode: "whole" }),
+    createSession: (config: { polish: boolean; translate: boolean; sttModel: string; engines: string[] }, o: { live: boolean }) => {
+      sessionOptions(config, o);
+      return new RecordingSession({ decode: async (bytes: Buffer) => bytes, asr: fakeAsr, polish: config.polish ? fakePolish : null, translate: config.translate, polishMode: "whole" });
+    },
   };
 });
 
@@ -69,21 +76,24 @@ const voiceInput = {
   filename: "recording.webm",
   prompt: null,
   timeoutMs: 10_000,
+  claude: null,
 };
+/** The way to Claude, as the server sends it along. */
+const route = { baseUrl: "http://pool", token: "tok" };
 
 describe("configure", () => {
   it("persists the config to <dataDir>/config.json", async () => {
     const config = { modelsDir: "/models", threads: 6, translate: false, polish: true, sttModel: "scribe_v2", formatModel: "haiku" };
     await expect(harness.experimental_call("configure", config)).resolves.toEqual({ ok: true });
-    expect(JSON.parse(await readFile(path.join(root, "data", "config.json"), "utf8"))).toEqual({ ...config, claudeProxy: null });
+    expect(JSON.parse(await readFile(path.join(root, "data", "config.json"), "utf8"))).toEqual(config);
   });
 
   it("still reads a config.json saved by the router version", async () => {
     await mkdir(path.join(root, "data"), { recursive: true });
-    await writeFile(path.join(root, "data", "config.json"), JSON.stringify({ modelsDir: "/m", threads: 3, translate: false, polish: true, serverUrl: "http://127.0.0.1:8091", polishModel: "gemma-4-26b", asrModel: "qwen3-asr" }));
+    await writeFile(path.join(root, "data", "config.json"), JSON.stringify({ modelsDir: "/m", threads: 3, translate: false, polish: true, serverUrl: "http://127.0.0.1:8091", polishModel: "gemma-4-26b", asrModel: "qwen3-asr", claudeProxy: null }));
     transcribeAudio.mockResolvedValue({ ok: true, model: "qwen3-asr", text: "" });
     await harness.experimental_call("ai.voice.transcribe", voiceInput);
-    expect(transcribeAudio.mock.calls[0]![1].config).toEqual({ modelsDir: "/m", threads: 3, translate: false, polish: true, sttModel: "scribe_v2", formatModel: "haiku", claudeProxy: null });
+    expect(transcribeAudio.mock.calls[0]![1].config).toEqual({ modelsDir: "/m", threads: 3, translate: false, polish: true, sttModel: "scribe_v2", formatModel: "haiku" });
   });
 });
 
@@ -112,9 +122,9 @@ describe("ai.voice.transcribe", () => {
     expect(result).toEqual({ ok: true, model: "qwen3-asr", text: "hello" });
     const [request, deps] = transcribeAudio.mock.calls[0]!;
     expect(request).toEqual({ model: "qwen3-asr", audioBase64: "AAAA", mimeType: "audio/webm", prompt: null, timeoutMs: 10_000 });
-    expect(deps.config).toEqual({ modelsDir: "~/.bb/whisper-models", threads: 12, translate: true, polish: true, sttModel: "scribe_v2", formatModel: "haiku", claudeProxy: null });
+    expect(deps.config).toEqual({ modelsDir: "~/.bb/whisper-models", threads: 12, translate: true, polish: true, sttModel: "scribe_v2", formatModel: "haiku" });
     expect(typeof deps.format).toBe("function");
-    expect(warm).toHaveBeenCalledWith("haiku", true); // the formatter boots while Scribe works
+    expect(warm).toHaveBeenCalledWith({ model: "haiku", translate: true, route: null }); // the formatter boots while Scribe works
     expect(deps.tempRoot).toBe(path.join(root, "tmp"));
     expect(deps.homeDir).toBe(os.homedir());
   });
@@ -123,7 +133,7 @@ describe("ai.voice.transcribe", () => {
     await harness.experimental_call("configure", { modelsDir: "/m", threads: 2, translate: false, polish: false, sttModel: "scribe_v1", formatModel: "sonnet" });
     transcribeAudio.mockResolvedValue({ ok: true, model: "qwen3-asr", text: "" });
     await harness.experimental_call("ai.voice.transcribe", voiceInput);
-    expect(transcribeAudio.mock.calls[0]![1].config).toEqual({ modelsDir: "/m", threads: 2, translate: false, polish: false, sttModel: "scribe_v1", formatModel: "sonnet", claudeProxy: null });
+    expect(transcribeAudio.mock.calls[0]![1].config).toEqual({ modelsDir: "/m", threads: 2, translate: false, polish: false, sttModel: "scribe_v1", formatModel: "sonnet" });
     expect(transcribeAudio.mock.calls[0]![1].format).toBeNull();
   });
 
@@ -142,19 +152,6 @@ describe("ai.voice.transcribe", () => {
   });
 });
 
-describe("ai.inference.complete", () => {
-  it("is not offered", async () => {
-    const result = await harness.experimental_call("ai.inference.complete", {
-      serviceId: "local",
-      model: "qwen3-asr",
-      reasoningEffort: "none",
-      prompt: "hi",
-      outputSchema: { type: "object" },
-      timeoutMs: 1000,
-    });
-    expect(result).toMatchObject({ ok: false, code: "request_failed" });
-  });
-});
 
 describe("clip signal", () => {
   it("emits one clip after a successful non-empty transcription", async () => {
@@ -192,12 +189,12 @@ describe("clip signal", () => {
 describe("classify", () => {
   it("asks Claude once for the whole batch and tolerates bad labels", async () => {
     askClaude.mockImplementation(async (_rt, o) => {
-      expect(o.model).toBe("haiku");
+      expect(o).toMatchObject({ model: "haiku", route });
       expect(o.prompt).toContain("commit and push this");
       expect(o.prompt).toContain("garbage");
       return '{"labels": ["code", "note", "banana"]}';
     });
-    const result = await harness.experimental_call("classify", { texts: ["commit and push this", "buy milk", "garbage"] });
+    const result = await harness.experimental_call("classify", { texts: ["commit and push this", "buy milk", "garbage"], claude: route });
     expect(result).toEqual({ labels: ["code", "note", null] });
     expect(askClaude).toHaveBeenCalledTimes(1);
   });
@@ -206,69 +203,86 @@ describe("classify", () => {
 describe("profile", () => {
   it("returns Claude's JSON persona", async () => {
     askClaude.mockResolvedValue(JSON.stringify({ title: "Context Clarifier", description: "You dictate plans.", catchphrase: "commit and push this", peakDescription: "Late nights." }));
-    const result = await harness.experimental_call("profile", { sample: ["commit and push this", "refactor the user service"], stats: "Peak: Monday at 9 p.m." });
+    const result = await harness.experimental_call("profile", { sample: ["commit and push this", "refactor the user service"], stats: "Peak: Monday at 9 p.m.", claude: route });
+    expect(askClaude).toHaveBeenCalledWith(expect.anything(), expect.objectContaining({ route }));
     expect(result).toEqual({ ok: true, title: "Context Clarifier", description: "You dictate plans.", catchphrase: "commit and push this", peakDescription: "Late nights." });
   });
   it("reports failure instead of throwing", async () => {
     askClaude.mockResolvedValue(null);
-    expect(await harness.experimental_call("profile", { sample: ["x"], stats: "" })).toEqual({ ok: false });
+    expect(await harness.experimental_call("profile", { sample: ["x"], stats: "", claude: null })).toEqual({ ok: false });
   });
 });
 
-describe("recording sessions", () => {
-  const id = "clip-0123456789";
+describe("transcription jobs", () => {
+  const id = "clip-0123456789-m1";
+  const start = (o: Record<string, unknown> = {}) => harness.experimental_call("recStart", { id, mime: "audio/webm", model: null, live: true, engines: ["scribe", "whisper"], claude: null, ...o } as never);
+  const answers = () => harness.experimental_getSignals().filter((s) => s.signal === "rec");
 
-  it("streams slices in and reports the outcome as a `rec` signal", async () => {
+  it("takes slices in and reports the outcome as a `rec` signal", async () => {
     fakeAsr.mockClear();
-    await expect(harness.experimental_call("recStart", { id, mime: "audio/webm", model: null })).resolves.toEqual({ ok: true });
-    await expect(harness.experimental_call("recAppend", { id, seq: 0, data: tone(1000) })).resolves.toEqual({ ok: true });
-    await expect(harness.experimental_call("recAppend", { id, seq: 1, data: tone(1000) })).resolves.toEqual({ ok: true });
+    await expect(start()).resolves.toEqual({ ok: true });
+    await expect(harness.experimental_call("recAppend", { id, data: tone(1000) })).resolves.toEqual({ ok: true });
+    await expect(harness.experimental_call("recAppend", { id, data: tone(1000) })).resolves.toEqual({ ok: true });
+    await expect(harness.experimental_call("recActive", null)).resolves.toEqual({ ids: [id] });
     await expect(harness.experimental_call("recFinish", { id })).resolves.toEqual({ ok: true });
-    await vi.waitFor(() => expect(harness.experimental_getSignals().filter((s) => s.signal === "rec")).toHaveLength(1));
-    const [signal] = harness.experimental_getSignals().filter((s) => s.signal === "rec");
-    expect(signal!.payload).toMatchObject({
-      ok: true,
-      id,
-      mime: "audio/webm",
-      model: "scribe_v2",
-      language: "Hindi",
-      durationMs: 2000,
-      rawText: "नमस्ते",
-      text: "Hello.",
-      polished: true,
-      translated: true,
-      chunks: 1,
+    await vi.waitFor(() => expect(answers()).toHaveLength(1));
+    expect(answers()[0]!.payload).toMatchObject({
+      ok: true, id, engine: "scribe", model: "scribe_v2", language: "Hindi", durationMs: 2000, rawText: "नमस्ते", text: "Hello.", polished: true, translated: true, chunks: 1, note: null,
     });
     expect(fakeAsr).toHaveBeenCalledTimes(1);
-    expect(warm).toHaveBeenCalledWith("haiku", true); // recStart boots the formatter while the user talks
+    expect(warm).toHaveBeenCalledWith({ model: "haiku", translate: true, route: null }); // recStart boots the formatter while the user talks
+    await vi.waitFor(async () => expect(await harness.experimental_call("recActive", null)).toEqual({ ids: [] }));
   });
 
-  it("rejects slices for an unknown recording and tolerates a cancel of one", async () => {
-    await expect(harness.experimental_call("recAppend", { id: "nope-000000000", seq: 0, data: "AAAA" })).resolves.toEqual({ ok: false, message: 'No recording "nope-000000000" in progress.' });
+  it("passes on what kind of job it is, the engines in order, and the stages", async () => {
+    await start({ live: false, engines: ["whisper"], model: "scribe_v1" });
+    const [config, options] = sessionOptions.mock.calls.at(-1)!;
+    expect(config).toMatchObject({ engines: ["whisper"], sttModel: "scribe_v1" });
+    expect(options.live).toBe(false);
+    options.onStage?.("whisper", "ElevenLabs is down.");
+    await vi.waitFor(() => expect(harness.experimental_getSignals().filter((s) => s.signal === "recStage")).toEqual([expect.objectContaining({ payload: { id, engine: "whisper", why: "ElevenLabs is down." } })]));
+  });
+
+  it("takes the way to Claude from the call, keeps it off the disk, and says when Claude did not clean up", async () => {
+    await start({ claude: route });
+    expect(warm).toHaveBeenCalledWith({ model: "haiku", translate: true, route });
+    await harness.experimental_call("configure", { modelsDir: "/m", threads: 2, translate: false, polish: true, sttModel: "scribe_v2", formatModel: "haiku" });
+    expect(await readFile(path.join(root, "data", "config.json"), "utf8")).not.toContain("tok");
+    onOutcome!({ message: "Claude took too long.", cause: "Claude: timeout" });
+    onOutcome!(null);
+    await vi.waitFor(() =>
+      expect(harness.experimental_getSignals().filter((s) => s.signal === "cleanUp").map((s) => s.payload)).toEqual([{ problem: { message: "Claude took too long.", cause: "Claude: timeout" } }, { problem: null }]),
+    );
+  });
+
+  it("starts no Claude when the clean-up is off", async () => {
+    await harness.experimental_call("configure", { modelsDir: "/m", threads: 2, translate: false, polish: false, sttModel: "scribe_v2", formatModel: "haiku" });
+    await start({ claude: route });
+    expect(warm).not.toHaveBeenCalled();
+  });
+
+  it("takes a long recording in several calls", async () => {
+    await start({ live: false });
+    const { HOST_SLICE_BYTES } = await import("./contract");
+    await expect(harness.experimental_call("recAppend", { id, data: Buffer.alloc(HOST_SLICE_BYTES).toString("base64") })).resolves.toEqual({ ok: true });
+    await expect(harness.experimental_call("recAppend", { id, data: Buffer.alloc(HOST_SLICE_BYTES).toString("base64") })).resolves.toEqual({ ok: true });
+  });
+
+  it("answers for a job it does not know, and tolerates cancelling one", async () => {
+    await expect(harness.experimental_call("recAppend", { id: "nope-000000000", data: "AAAA" })).resolves.toEqual({ ok: false, message: 'No recording "nope-000000000" in progress.' });
     await expect(harness.experimental_call("recFinish", { id: "nope-000000000" })).resolves.toMatchObject({ ok: false });
     await expect(harness.experimental_call("recCancel", { id: "nope-000000000" })).resolves.toEqual({ ok: true });
-    await harness.experimental_call("recStart", { id, mime: "audio/webm", model: null });
+    await start();
     await expect(harness.experimental_call("recCancel", { id })).resolves.toEqual({ ok: true });
-    await expect(harness.experimental_call("recAppend", { id, seq: 0, data: "AAAA" })).resolves.toMatchObject({ ok: false });
+    await expect(harness.experimental_call("recAppend", { id, data: "AAAA" })).resolves.toMatchObject({ ok: false });
   });
 
-  it("transcribes a whole clip at once (retry path) and honours a model override", async () => {
-    fakeAsr.mockClear();
-    await expect(harness.experimental_call("recTranscribe", { id, mime: "audio/webm", model: "scribe_v1", data: tone(1500) })).resolves.toEqual({ ok: true });
-    await vi.waitFor(() => expect(harness.experimental_getSignals().filter((s) => s.signal === "rec")).toHaveLength(1));
-    expect(harness.experimental_getSignals().filter((s) => s.signal === "rec")[0]!.payload).toMatchObject({ ok: true, id, model: "scribe_v1", durationMs: 1500, text: "Hello." });
-  });
-
-  it("refuses whisper.cpp models on the streaming path", async () => {
-    await expect(harness.experimental_call("recStart", { id, mime: "audio/webm", model: "whisper-small" })).resolves.toMatchObject({ ok: false });
-  });
-
-  it("reports a recogniser failure as a failed `rec` signal", async () => {
+  it("reports a failure as a failed `rec` signal", async () => {
     fakeAsr.mockRejectedValueOnce(new Error("ElevenLabs down"));
-    await harness.experimental_call("recStart", { id, mime: "audio/webm", model: null });
-    await harness.experimental_call("recAppend", { id, seq: 0, data: tone(1000) });
+    await start();
+    await harness.experimental_call("recAppend", { id, data: tone(1000) });
     await harness.experimental_call("recFinish", { id });
-    await vi.waitFor(() => expect(harness.experimental_getSignals().filter((s) => s.signal === "rec")).toHaveLength(1));
-    expect(harness.experimental_getSignals().filter((s) => s.signal === "rec")[0]!.payload).toEqual({ ok: false, id, at: expect.any(Number), code: "asr_failed", message: "ElevenLabs down" });
+    await vi.waitFor(() => expect(answers()).toHaveLength(1));
+    expect(answers()[0]!.payload).toEqual({ ok: false, id, at: expect.any(Number), code: "asr_failed", message: "ElevenLabs down" });
   });
 });

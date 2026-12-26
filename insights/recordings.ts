@@ -1,279 +1,377 @@
-// The server half of a recording: rows and audio go into SQLite as slices
-// arrive, the host does the recognising, and the outcome comes back as the
-// `rec` signal. Nothing here waits on a model, so no bb timeout applies.
+// The server half of a recording: numbered slices go into SQLite as they
+// arrive, and only then is anything transcribed. The device keeps its copy
+// until `rec_close` says the whole recording is here, checked by its hash.
+import { createHash, randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import type { RecSignal } from "../contract.js";
+import type { RecSignal, RecStage } from "../contract.js";
+import type { EngineName } from "../whole.js";
+import { registerAudioRoute } from "./audio-route.js";
 import { dayOf, type Surface } from "./clip.js";
-import type { InsightsStore } from "./store.js";
-import { countWords, fillerCount, wordEdits } from "./text.js";
-import { recordingRpcContract, type RecResultDto } from "./rpc.js";
+import { TranscriptionJobs, outcomeOf, type JobHost } from "./jobs.js";
+import type { ClipRow, EndReason, RecordingStore } from "./recording-store.js";
+import { recordingRpcContract, type ClipRowDto, type RecCloseDto, type RecResultDto, type RefusalDto, type TranscriptionMode } from "./rpc.js";
 
-/** Longest a `rec_result` call waits before answering `pending`. */
+/** Longest a call waits for a text before answering `pending`. */
 export const RESULT_WAIT_MS = 25_000;
-/** Longest `rec_finish` waits for appends the client sent just before Stop; past it the tail goes in anyway. */
-export const APPEND_WAIT_MS = 10_000;
-/** A row still in progress after this long is a recording that never came back. */
-export const STUCK_AFTER_MS = 10 * 60_000;
-/** bb caps a host call at 8 MiB; base64 of this many audio bytes stays under it. */
-export const MAX_RETRY_AUDIO_BYTES = 5_500_000;
-const HISTORY_PAGE = 50;
-
-export interface RecordingHostClient {
-  call(method: "recStart", input: { id: string; mime: string; model: string | null }): Promise<{ ok: boolean; message?: string }>;
-  call(method: "recAppend", input: { id: string; seq: number; data: string }): Promise<{ ok: boolean; message?: string }>;
-  call(method: "recFinish", input: { id: string }): Promise<{ ok: boolean; message?: string }>;
-  call(method: "recCancel", input: { id: string }): Promise<{ ok: boolean; message?: string }>;
-  call(method: "recTranscribe", input: { id: string; mime: string; model: string | null; data: string }): Promise<{ ok: boolean; message?: string }>;
-}
+/** A recording nothing has arrived for since this long lost its device; what is here gets transcribed. */
+export const IDLE_MS = 3 * 60_000;
+/** A recording the user threw away is kept this long, in case it was a slip. */
+export const DISCARDED_DAYS = 7;
+/** A text the page never got is offered in the composer for this long. */
+const OFFER_MS = 24 * 3_600_000;
+/** …but not in the seconds in which the page that asked for it is still picking it up. */
+const OFFER_AFTER_MS = 8000;
+/** The most the composer is told about at once. */
+const OFFERS = 5;
+const TICK_MS = 15_000;
+const DAY_MS = 86_400_000;
+/** A whole file is stored in pieces of this size. */
+const PIECE_BYTES = 256 * 1024;
+/** An older page that throws away a recording this short never meant to make one. */
+const SLIP_MS = 1500;
 
 export interface RecordingDeps {
   bb: Pick<BbPluginApi, "rpc" | "http" | "realtime" | "log" | "background">;
-  store: InsightsStore;
-  host: RecordingHostClient;
+  store: RecordingStore;
+  host: JobHost;
   /** The ElevenLabs model recorded on a new clip. */
   sttModel: () => Promise<string>;
+  mode: () => Promise<TranscriptionMode>;
+  setMode: (mode: TranscriptionMode) => Promise<void>;
+  /** This machine's name, for the page ("Whisper on the server"). */
+  serverName: string;
+  /** Why Claude did not clean up the last text. */
+  cleanUpProblem: () => Promise<string | null>;
   retentionDays: () => Promise<number>;
   now?: () => number;
 }
 
-type Outcome = Exclude<RecResultDto, { status: "pending" }>;
+export interface Recordings {
+  onRecSignal: (payload: RecSignal) => void;
+  onRecStage: (payload: RecStage) => void;
+  /** Close what lost its device, start due retries, restart lost jobs. */
+  tick: () => Promise<void>;
+  purge: () => Promise<void>;
+  /** A complete file from bb itself: saved first, then transcribed. */
+  transcribeFile: (file: { data: Buffer; mime: string; surface: Surface }, signal: AbortSignal) => Promise<string>;
+  /** Transcribe a kept recording again. */
+  transcribe: (id: number, engine: "auto" | EngineName, fresh: boolean) => Promise<{ ok: true } | RefusalDto>;
+  wait: (id: number, ms: number) => Promise<RecResultDto>;
+  /** The plugin is reloading. */
+  close: () => void;
+}
 
-export function registerRecordings(deps: RecordingDeps): { onRecSignal: (payload: RecSignal) => void; sweepStuck: () => void; purgeAudio: () => Promise<void> } {
-  const { bb, store, host } = deps;
+const enginesFor = (mode: TranscriptionMode): EngineName[] => (mode === "whisper" ? ["whisper"] : ["scribe", "whisper"]);
+
+function refuse(code: RefusalDto["code"], message: string): RefusalDto {
+  return { ok: false, code, message };
+}
+
+export function registerRecordings(deps: RecordingDeps): Recordings {
+  const { bb, store } = deps;
   const now = deps.now ?? (() => Date.now());
-  const waiters = new Map<string, Set<(o: Outcome) => void>>();
-  /** Sessions whose host calls failed: audio keeps landing in SQLite, the finish fails with the reason. */
-  const hostBroken = new Map<string, string>();
-  /** Appends stored and forwarded per recording, and the finishes waiting for a count. */
-  const landed = new Map<string, number>();
-  const landedWaiters = new Map<string, Set<() => void>>();
 
-  function appendLanded(uid: string): void {
-    landed.set(uid, (landed.get(uid) ?? 0) + 1);
-    for (const wake of landedWaiters.get(uid) ?? []) wake();
+  function changed(clip: ClipRow): void {
+    bb.realtime.publish("voice-history", { id: clip.id, status: clip.status });
+    if (clip.status === "done") bb.realtime.publish("voice-clip", { words: clip.words, day: clip.day });
   }
-  /** Resolve once `count` appends have landed, or after APPEND_WAIT_MS. */
-  async function appendsLanded(uid: string, count: number): Promise<void> {
-    const deadline = Date.now() + APPEND_WAIT_MS;
-    while ((landed.get(uid) ?? 0) < count && Date.now() < deadline) {
-      await new Promise<void>((resolve) => {
-        const set = landedWaiters.get(uid) ?? new Set();
-        landedWaiters.set(uid, set);
-        const wake = () => {
-          clearTimeout(timer);
-          set.delete(wake);
-          resolve();
-        };
-        const timer = setTimeout(wake, Math.max(1, deadline - Date.now()));
-        set.add(wake);
-      });
+  const jobs = new TranscriptionJobs({ store, host: deps.host, engines: async () => enginesFor(await deps.mode()), changed, log: bb.log, now });
+
+  async function open(r: { uid: string; surface: Surface; mime: string; at: number; live: boolean; delivered: boolean }): Promise<ClipRow> {
+    const model = await deps.sttModel();
+    const existing = store.clipByUid(r.uid);
+    if (existing !== null) return existing;
+    // A device clock that runs ahead must not put a recording in the future.
+    const at = Math.min(r.at, now());
+    const id = store.create({ uid: r.uid, at, day: dayOf(at), surface: r.surface, mime: r.mime, model, now: now(), delivered: r.delivered });
+    const clip = store.clip(id)!;
+    changed(clip);
+    if (r.live) await jobs.startLive(clip);
+    return clip;
+  }
+
+  /** Slices into the database, then on to the live job. A recording that looked over picks up again. */
+  function addSlices(clip: ClipRow, first: number, slices: readonly Buffer[]): number {
+    const added = store.put(clip.id, first, slices, now());
+    if (added > 0 && clip.status !== "recording" && clip.savedAt === null) {
+      jobs.stop(clip);
+      store.reopen(clip.id);
+      changed(store.clip(clip.id)!);
     }
-    landedWaiters.delete(uid);
-  }
-  async function appendSlice(uid: string, clipId: number, seq: number, data: string): Promise<void> {
-    store.appendAudio(clipId, Buffer.from(data, "base64"), now());
-    if (!hostBroken.has(uid)) await hostCall(uid, () => host.call("recAppend", { id: uid, seq, data }));
-    appendLanded(uid);
+    jobs.forward(clip.id);
+    return store.through(clip.id);
   }
 
-  function settle(uid: string, outcome: Outcome): void {
-    const set = waiters.get(uid);
-    waiters.delete(uid);
-    for (const resolve of set ?? []) resolve(outcome);
+  async function end(id: number, reason: EndReason): Promise<void> {
+    const clip = store.clip(id);
+    if (clip === null) return;
+    if (clip.status === "recording") {
+      store.end(id, reason, now());
+      if (reason === "cancelled") {
+        jobs.stop(clip);
+        store.keep(id);
+        changed(store.clip(id)!);
+      } else await jobs.finish(id);
+    } else if (reason !== "cancelled" && clip.status === "kept") {
+      // Thrown away a moment ago, wanted after all.
+      store.end(id, reason, now());
+      await jobs.run(id);
+    } else if (clip.endReason === "interrupted") store.end(id, reason, now());
   }
-  function publish(id: number, status: string, words: number, day: string): void {
-    bb.realtime.publish("voice-clip", { words, day });
-    bb.realtime.publish("voice-history", { id, status });
+
+  async function transcribe(id: number, engine: "auto" | EngineName, fresh: boolean): Promise<{ ok: true } | RefusalDto> {
+    const clip = store.clip(id);
+    if (clip === null) return refuse("unknown", "That recording is gone.");
+    if (clip.status === "recording") return refuse("busy", "That recording is still arriving.");
+    if (engine !== "auto" && !fresh && clip.engines.includes(engine)) {
+      jobs.stop(clip);
+      store.showEngine(id, engine);
+      changed(store.clip(id)!);
+      return { ok: true };
+    }
+    if (clip.audioBytes === 0) return refuse("failed", "No audio was kept for this recording.");
+    store.resetTries(id);
+    await jobs.run(id, engine === "auto" ? undefined : [engine]);
+    return { ok: true };
   }
-  function fail(uid: string, id: number, day: string, message: string): void {
-    store.failClip(id, message);
-    hostBroken.delete(uid);
-    landed.delete(uid);
-    publish(id, "failed", 0, day);
-    settle(uid, { status: "failed", id, message });
+
+  function forget(clip: ClipRow): void {
+    jobs.stop(clip);
+    store.delete(clip.id);
+    jobs.release(clip.id);
+    bb.realtime.publish("voice-history", { id: clip.id, status: "deleted" });
+    bb.realtime.publish("voice-clip", { words: 0, day: clip.day });
   }
-  function describe(error: unknown): string {
-    return error instanceof Error ? error.message : String(error);
+
+  async function saveFile(uid: string, file: { data: Buffer; mime: string; surface: Surface }, delivered: boolean): Promise<ClipRow> {
+    const clip = await open({ uid, surface: file.surface, mime: file.mime, at: now(), live: false, delivered });
+    const pieces: Buffer[] = [];
+    for (let at = 0; at < file.data.length; at += PIECE_BYTES) pieces.push(file.data.subarray(at, at + PIECE_BYTES));
+    store.put(clip.id, 0, pieces, now());
+    store.markSaved(clip.id, createHash("sha256").update(file.data).digest("hex"), now());
+    store.end(clip.id, "stopped", now());
+    return store.clip(clip.id)!;
   }
-  async function hostCall<T extends { ok: boolean; message?: string }>(uid: string, call: () => Promise<T>): Promise<boolean> {
+
+  function dto(c: ClipRow): ClipRowDto {
+    return {
+      id: c.id, uid: c.uid, at: c.at, day: c.day, surface: c.surface, language: c.language, durationMs: c.durationMs, text: c.text === "" ? c.rawText : c.text, words: c.words,
+      translated: c.translated, engine: c.engine, engines: c.engines, status: c.status, error: c.error, note: c.note, stage: jobs.stageOf(c),
+      endReason: c.endReason, saved: c.savedAt !== null, nextTryAt: c.nextTryAt, audioBytes: c.audioBytes,
+    };
+  }
+
+  /** A full disk is worth its own answer: the device then keeps its copy and says why it waits. */
+  function refusalFor(error: unknown): RefusalDto {
+    const code = (error as { code?: unknown } | null)?.code;
+    if (code === "SQLITE_FULL" || code === "ENOSPC") return refuse("storage_full", `${deps.serverName}'s disk is full.`);
+    return refuse("failed", error instanceof Error ? error.message : String(error));
+  }
+  const decode = (data: readonly string[]) => data.map((slice) => Buffer.from(slice, "base64"));
+  /** What goes wrong with the database reaches the device as an answer, so it keeps its copy. */
+  async function answer<T>(work: () => Promise<T>): Promise<T | RefusalDto> {
     try {
-      const result = await call();
-      if (!result.ok) hostBroken.set(uid, result.message ?? "The host declined the recording.");
-      return result.ok;
+      return await work();
     } catch (error) {
-      hostBroken.set(uid, `Host unreachable: ${describe(error)}`);
-      return false;
+      const refusal = refusalFor(error);
+      bb.log.warn(`recording not stored: ${refusal.message}`);
+      return refusal;
     }
-  }
-
-  /** Answer now when the clip is settled; otherwise hold the call until the `rec` signal lands (or RESULT_WAIT_MS). */
-  function waitFor(clip: ReturnType<InsightsStore["clip"]>, waitMs = RESULT_WAIT_MS): Promise<RecResultDto> {
-    if (clip === null) return Promise.resolve({ status: "failed", id: 0, message: "No recording with that id." });
-    if (clip.status === "done") return Promise.resolve({ status: "done", id: clip.id, text: clip.text });
-    if (clip.status === "failed") return Promise.resolve({ status: "failed", id: clip.id, message: clip.error ?? "Transcription failed." });
-    const uid = clip.uid ?? "";
-    return new Promise<RecResultDto>((resolve) => {
-      const set = waiters.get(uid) ?? new Set();
-      waiters.set(uid, set);
-      const timer = setTimeout(() => {
-        set.delete(done);
-        resolve({ status: "pending" });
-      }, waitMs);
-      const done = (outcome: Outcome) => {
-        clearTimeout(timer);
-        resolve(outcome);
-      };
-      set.add(done);
-    });
-  }
-
-  function onRecSignal(payload: RecSignal): void {
-    const clip = store.clipByUid(payload.id);
-    if (clip === null) {
-      bb.log.warn(`rec signal for unknown recording ${payload.id}`);
-      return;
-    }
-    if (!payload.ok) {
-      fail(payload.id, clip.id, clip.day, payload.message);
-      return;
-    }
-    const text = payload.text.trim();
-    store.completeClip(clip.id, {
-      language: payload.language,
-      durationMs: payload.durationMs,
-      rawText: payload.rawText,
-      text,
-      rawWords: countWords(payload.rawText),
-      words: countWords(text),
-      fixes: payload.translated ? 0 : wordEdits(payload.rawText, text),
-      fillers: fillerCount(payload.rawText),
-      translated: payload.translated,
-      polished: payload.polished,
-      asrMs: payload.asrMs,
-      polishMs: payload.polishMs,
-      engine: "scribe",
-      model: payload.model,
-    });
-    hostBroken.delete(payload.id);
-    publish(clip.id, "done", countWords(text), clip.day);
-    settle(payload.id, { status: "done", id: clip.id, text });
   }
 
   bb.rpc.register(recordingRpcContract, {
+    rec_open: ({ uid, surface, mime, startedAt, live }) =>
+      answer(async () => {
+        const clip = await open({ uid, surface, mime, at: startedAt, live, delivered: false });
+        return { ok: true as const, id: clip.id, through: store.through(clip.id), saved: clip.savedAt !== null };
+      }),
+    rec_put: ({ uid, seq, data }) =>
+      answer(async () => {
+        const clip = store.clipByUid(uid);
+        if (clip === null) return refuse("unknown", "No recording with that id.");
+        if (clip.savedAt !== null) return { ok: true as const, through: store.through(clip.id) };
+        return { ok: true as const, through: addSlices(clip, seq, decode(data)) };
+      }),
+    rec_close: ({ uid, seq, data, slices, sha256, reason, wait }) =>
+      answer<RecCloseDto>(async () => {
+        const started = Date.now();
+        const clip = store.clipByUid(uid);
+        if (clip === null) return refuse("unknown", "No recording with that id.");
+        if (clip.savedAt === null) {
+          const through = addSlices(clip, seq, decode(data));
+          if (through < slices) return { ok: true, saved: false, through };
+          if (store.sha256(clip.id, slices) !== sha256) return refuse("mismatch", "The audio here differs from the device's copy.");
+          store.markSaved(clip.id, sha256, now());
+        }
+        await end(clip.id, reason);
+        const result = wait ? await jobs.wait(clip.id, RESULT_WAIT_MS - (Date.now() - started)) : null;
+        return { ok: true, saved: true, id: clip.id, result };
+      }),
+    rec_drop: ({ uid }) =>
+      answer(async () => {
+        const clip = store.clipByUid(uid);
+        if (clip !== null && clip.savedAt === null) forget(clip);
+        return { ok: true as const };
+      }),
+    rec_find: async ({ sha256 }) => {
+      const clip = store.clipBySha(sha256);
+      return { clip: clip === null ? null : { id: clip.id, uid: clip.uid } };
+    },
+    rec_seen: async ({ id }) => {
+      store.markDelivered(id, now());
+      bb.realtime.publish("voice-history", { id, status: "seen" });
+      return { ok: true as const };
+    },
+    rec_offers: async () => ({
+      offers: store.undelivered(now() - OFFER_MS, now() - OFFER_AFTER_MS, OFFERS).map((c) => ({ id: c.id, uid: c.uid ?? "", at: c.at, durationMs: c.durationMs, text: c.text })),
+      making: store.unfinished(now() - OFFER_MS, OFFERS).map((c) => ({ id: c.id, uid: c.uid ?? "", at: c.at, nextTryAt: c.nextTryAt })),
+    }),
+    clip_wait: ({ id }) => jobs.wait(id, RESULT_WAIT_MS),
+    clip_transcribe: ({ id, engine, fresh }) => answer(() => transcribe(id, engine, fresh)),
+    clip_delete: ({ id }) =>
+      answer(async () => {
+        const clip = store.clip(id);
+        if (clip !== null) forget(clip);
+        return { ok: true as const };
+      }),
+    history_list: async ({ before, limit, query }) => {
+      const rows = store.history({ before, limit: limit + 1, query });
+      return { clips: rows.slice(0, limit).map(dto), hasMore: rows.length > limit };
+    },
+    voice_status: async () => ({ server: deps.serverName, mode: await deps.mode(), cleanUpProblem: await deps.cleanUpProblem() }),
+    voice_mode: async ({ mode }) => {
+      await deps.setMode(mode);
+      return { mode };
+    },
+
+    // ---- a page from before 1.5, until it reloads
     rec_start: async ({ uid, surface, mime }) => {
       if (store.clipByUid(uid) !== null) return { ok: false as const, message: "That recording id is already in use." };
-      const at = now();
-      const id = store.startRecording({ uid, at, day: dayOf(at), surface: surface as Surface, mime, model: await deps.sttModel() });
-      publish(id, "recording", 0, dayOf(at));
-      await hostCall(uid, () => host.call("recStart", { id: uid, mime, model: null }));
-      return { ok: true as const, id };
+      const clip = await open({ uid, surface, mime, at: now(), live: true, delivered: true });
+      return { ok: true as const, id: clip.id };
     },
     rec_append: async ({ uid, seq, data }) => {
       const clip = store.clipByUid(uid);
-      if (clip === null || clip.status !== "recording") return { ok: false as const, message: "No recording in progress with that id." };
-      await appendSlice(uid, clip.id, seq, data);
+      if (clip === null || clip.savedAt !== null) return { ok: false as const, message: "No recording in progress with that id." };
+      addSlices(clip, seq, decode([data]));
       return { ok: true as const };
     },
     rec_finish: async ({ uid, appends, tail, wait }) => {
       const started = Date.now();
       const clip = store.clipByUid(uid);
       if (clip === null) return { ok: false as const, message: "No recording with that id." };
-      if (clip.status === "recording") {
+      if (clip.savedAt === null) {
         // Appends sent just before Stop may still be on their way; the tail goes in after them.
-        if (appends !== undefined) await appendsLanded(uid, appends);
-        if (tail !== undefined && tail !== "") await appendSlice(uid, clip.id, landed.get(uid) ?? 0, tail);
-        landed.delete(uid);
-        store.setStatus(clip.id, "transcribing");
-        publish(clip.id, "transcribing", 0, clip.day);
-        const broken = hostBroken.get(uid);
-        if (broken !== undefined) fail(uid, clip.id, clip.day, broken);
-        else if (!(await hostCall(uid, () => host.call("recFinish", { id: uid })))) fail(uid, clip.id, clip.day, hostBroken.get(uid) ?? "The host could not finish the recording.");
+        while (appends !== undefined && store.through(clip.id) < appends && Date.now() - started < 10_000) await new Promise((resolve) => setTimeout(resolve, 50));
+        if (tail !== undefined && tail !== "") addSlices(clip, Math.max(appends ?? 0, store.through(clip.id)), decode([tail]));
+        store.markSaved(clip.id, null, now());
+        await end(clip.id, "stopped");
       }
       if (wait !== true) return { ok: true as const };
-      return { ok: true as const, result: await waitFor(store.clipByUid(uid), RESULT_WAIT_MS - (Date.now() - started)) };
+      return { ok: true as const, result: await jobs.wait(clip.id, RESULT_WAIT_MS - (Date.now() - started)) };
     },
     rec_cancel: async ({ uid }) => {
       const clip = store.clipByUid(uid);
-      if (clip !== null) {
-        store.deleteClip(clip.id);
-        publish(clip.id, "deleted", 0, clip.day);
+      if (clip === null || clip.savedAt !== null) return { ok: true as const };
+      if (now() - clip.at < SLIP_MS) forget(clip);
+      else {
+        store.markSaved(clip.id, null, now());
+        await end(clip.id, "cancelled");
       }
-      hostBroken.delete(uid);
-      landed.delete(uid);
-      settle(uid, { status: "failed", id: clip?.id ?? 0, message: "cancelled" });
-      await host.call("recCancel", { id: uid }).catch(() => undefined);
       return { ok: true as const };
     },
-    rec_result: async ({ uid }) => waitFor(store.clipByUid(uid)),
-    clip_wait: async ({ id }) => waitFor(store.clip(id)),
+    rec_result: async ({ uid }) => {
+      const clip = store.clipByUid(uid);
+      return clip === null ? outcomeOf(null)! : jobs.wait(clip.id, RESULT_WAIT_MS);
+    },
     rec_transcribe: async ({ uid, surface, mime, data }) => {
       if (store.clipByUid(uid) !== null) return { ok: false as const, message: "That recording id is already in use." };
-      const at = now();
-      const id = store.startRecording({ uid, at, day: dayOf(at), surface: surface as Surface, mime, model: await deps.sttModel() });
-      store.appendAudio(id, Buffer.from(data, "base64"), at);
-      store.setStatus(id, "transcribing");
-      publish(id, "transcribing", 0, dayOf(at));
-      if (!(await hostCall(uid, () => host.call("recTranscribe", { id: uid, mime, model: null, data })))) fail(uid, id, dayOf(at), hostBroken.get(uid) ?? "The host could not start the transcription.");
-      return { ok: true as const, id };
+      const clip = await saveFile(uid, { data: Buffer.from(data, "base64"), mime, surface }, true);
+      await jobs.run(clip.id);
+      return { ok: true as const, id: clip.id };
     },
     clip_retry: async ({ id }) => {
-      const clip = store.clip(id);
-      if (clip === null) return { ok: false as const, message: "No such clip." };
-      if (clip.status === "recording" || clip.status === "transcribing") return { ok: false as const, message: "That clip is still being transcribed." };
-      const audio = store.audioFor(id);
-      if (audio === null) return { ok: false as const, message: "No audio was kept for this clip." };
-      if (audio.bytes > MAX_RETRY_AUDIO_BYTES) return { ok: false as const, message: "This clip is too large to send for a retry." };
-      const uid = clip.uid ?? `retry-${id}-${at36(now())}`;
-      if (clip.uid === null) store.setUid(id, uid);
-      store.setStatus(id, "transcribing");
-      publish(id, "transcribing", 0, clip.day);
-      if (!(await hostCall(uid, () => host.call("recTranscribe", { id: uid, mime: audio.mime, model: null, data: audio.data.toString("base64") })))) {
-        fail(uid, id, clip.day, hostBroken.get(uid) ?? "The host could not start the transcription.");
-      }
-      return { ok: true as const };
-    },
-    clip_delete: async ({ id }) => {
-      const clip = store.clip(id);
-      if (clip !== null) {
-        store.deleteClip(id);
-        publish(id, "deleted", 0, clip.day);
-      }
-      return { ok: true as const };
-    },
-    history_list: async ({ before, limit, query }) => {
-      const rows = store.history({ before, limit: Math.min(limit, HISTORY_PAGE * 4) + 1, query });
-      const hasMore = rows.length > limit;
-      return { clips: (hasMore ? rows.slice(0, limit) : rows).map((c) => ({ ...c })), hasMore };
+      const result = await transcribe(id, "auto", true);
+      return result.ok ? result : { ok: false as const, message: result.message };
     },
   });
 
-  // Playback for the History tab: GET /api/v1/plugins/local-voice/http/clip-audio?id=<clip id>
-  bb.http.route("GET", "/clip-audio", async (c) => {
-    const id = Number.parseInt(c.req.query("id") ?? "", 10);
-    const audio = Number.isFinite(id) ? store.audioFor(id) : null;
-    if (audio === null) return c.json({ ok: false, error: "no audio for that clip" }, 404);
-    return new Response(new Uint8Array(audio.data), { status: 200, headers: { "content-type": audio.mime, "content-length": String(audio.bytes), "cache-control": "private, max-age=3600" } });
-  });
+  registerAudioRoute(bb, store);
 
-  function sweepStuck(): void {
-    for (const id of store.staleRecordings(now() - STUCK_AFTER_MS)) {
-      const clip = store.clip(id);
-      if (clip === null) continue;
-      fail(clip.uid ?? "", id, clip.day, "The transcription never came back (restart or crash). Retry keeps the audio.");
+  async function transcribeFile(file: { data: Buffer; mime: string; surface: Surface }, signal: AbortSignal): Promise<string> {
+    const known = store.clipBySha(createHash("sha256").update(file.data).digest("hex"));
+    const clip = known ?? (await saveFile(`file-${randomUUID()}`, file, false));
+    if (clip.status !== "done" && clip.status !== "transcribing") await jobs.run(clip.id);
+    while (!signal.aborted) {
+      const result = await Promise.race([jobs.wait(clip.id, RESULT_WAIT_MS), new Promise<null>((resolve) => signal.addEventListener("abort", () => resolve(null), { once: true }))]);
+      if (result === null) break;
+      if (result.status === "failed") throw new Error(`Recording saved. ${result.message}`);
+      if (result.status === "done") {
+        store.markDelivered(clip.id, now());
+        return result.text;
+      }
+    }
+    throw new Error("Recording saved. The text is still being made; it will be in Recordings.");
+  }
+
+  async function sweepIdle(): Promise<void> {
+    for (const clip of store.idle(now() - IDLE_MS)) {
+      store.end(clip.id, "interrupted", clip.lastChunkAt ?? clip.at);
+      if (clip.audioBytes > 0) await jobs.run(clip.id);
+      else {
+        jobs.stop(clip);
+        store.keep(clip.id, "Nothing has arrived yet. It uploads when that device is back.");
+        changed(store.clip(clip.id)!);
+      }
     }
   }
-  async function purgeAudio(): Promise<void> {
+  let closed = false;
+  function close(): void {
+    closed = true;
+    jobs.close();
+  }
+  let ticking = false;
+  async function tick(): Promise<void> {
+    if (ticking || closed) return;
+    ticking = true;
+    try {
+      await sweepIdle();
+      await jobs.tick();
+    } catch (error) {
+      if (!closed) bb.log.warn(`recordings check failed: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      ticking = false;
+    }
+  }
+
+  async function purge(): Promise<void> {
+    for (const clip of store.expired(now() - DISCARDED_DAYS * DAY_MS)) forget(clip);
     const days = await deps.retentionDays();
     if (days <= 0) return;
-    const dropped = store.purgeAudioBefore(now() - days * 86_400_000);
-    if (dropped > 0) bb.log.info(`dropped audio of ${dropped} clips older than ${days} days`);
+    const dropped = store.purgeAudio(now() - days * DAY_MS);
+    if (dropped > 0) bb.log.info(`dropped the audio of recordings older than ${days} days (${dropped} slices)`);
   }
-  bb.background.schedule("stuck-recordings", "* * * * *", async () => sweepStuck());
-  bb.background.schedule("audio-retention", "17 3 * * *", purgeAudio);
 
-  return { onRecSignal, sweepStuck, purgeAudio };
-}
+  bb.background.service("recordings", {
+    async start(signal) {
+      const rest = (ms: number) =>
+        new Promise<void>((resolve) => {
+          const timer = setTimeout(done, ms);
+          function done() {
+            clearTimeout(timer);
+            signal.removeEventListener("abort", done);
+            resolve();
+          }
+          signal.addEventListener("abort", done, { once: true });
+        });
+      while (!signal.aborted && !closed && store.fillHashes(10) > 0) await rest(20);
+      while (!signal.aborted) {
+        await tick();
+        await rest(TICK_MS);
+      }
+    },
+  });
+  bb.background.schedule("audio-retention", "17 3 * * *", purge);
 
-function at36(ms: number): string {
-  return ms.toString(36);
+  return { onRecSignal: (p) => jobs.onSignal(p), onRecStage: (p) => jobs.onStage(p), tick, purge, transcribeFile, transcribe, wait: (id, ms) => jobs.wait(id, ms), close };
 }

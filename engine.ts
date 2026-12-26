@@ -1,8 +1,7 @@
-// The engine: ElevenLabs Scribe for recognition, then Claude (on the host's
-// own Claude Code login) formats the dictation the way a transcriptionist
-// would — fillers out, punctuation, lists, identifiers, Hindi in Latin
-// letters or, when asked, English.
-import type { ClaudeFormatter } from "./formatter.js";
+// The engine: ElevenLabs Scribe for recognition, then Claude formats the
+// dictation the way a transcriptionist would — fillers out, punctuation,
+// lists, identifiers, Hindi in Latin letters or, when asked, English.
+import type { ClaudeFormatter, ClaudeTarget } from "./formatter.js";
 import { DEFAULT_STT_MODEL, EngineError, scribeRequest } from "./scribe.js";
 import { RecordingSession, pcmToWav } from "./stream.js";
 import { failure, wavPcm, type AiServiceFailure } from "./whisper.js";
@@ -30,8 +29,8 @@ export { EngineError };
 /** The formatter step as the session sees it: text in, formatted text or null (keep Scribe's) out. */
 export type FormatFn = (text: string, translate: boolean, signal: AbortSignal, budgetMs?: number) => Promise<string | null>;
 
-export function formatFn(formatter: ClaudeFormatter, model: string): FormatFn {
-  return (text, translate, signal, budgetMs) => formatter.format(text, { translate, model, signal, ...(budgetMs === undefined ? {} : { timeoutMs: budgetMs }) });
+export function formatFn(formatter: ClaudeFormatter, claude: ClaudeTarget): FormatFn {
+  return (text, translate, signal, budgetMs) => formatter.format(text, { ...claude, translate }, { signal, ...(budgetMs === undefined ? {} : { timeoutMs: budgetMs }) });
 }
 
 export interface ScribeTranscribeArgs {

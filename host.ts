@@ -1,38 +1,34 @@
-import { chmod, mkdir, readFile, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readFile, readdir, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { defineRpcContract } from "@get-bb/plugin-sdk";
-import { experimental_aiServicesHostContract } from "@get-bb/plugin-sdk/ai-services";
-import { experimental_defineHostEntry } from "@get-bb/plugin-sdk/host";
+import { experimental_defineHostEntry, type ExperimentalHostRpcContext } from "@get-bb/plugin-sdk/host";
 import { classifyTexts } from "./classify.js";
-import { SESSION_IDLE_MS, SessionRegistry, createSession, type SessionEntry } from "./recording.js";
-import { formatFn, selectEngine } from "./engine.js";
-import { ClaudeFormatter, poolEnv, type ClaudeRuntime } from "./formatter.js";
+import { SESSION_IDLE_MS, SessionRegistry, createSession, type RecordingConfig, type SessionEntry } from "./recording.js";
+import { formatFn, selectEngine, type FormatFn } from "./engine.js";
+import { ClaudeFormatter, type ClaudeRuntime } from "./formatter.js";
+import { findLocalModel } from "./local-whisper.js";
 import { generatePersona } from "./profile.js";
-import { LOCAL_VOICE_SERVICE_ID, hostSignals, serverHostContract, whisperConfigSchema, type WhisperConfig } from "./contract.js";
-import { API_KEY_FILE, readApiKey } from "./scribe.js";
+import { LOCAL_VOICE_SERVICE_ID, hostSignals, serverHostContract, whisperConfigSchema, type ClaudeRoute, type WhisperConfig } from "./contract.js";
+import { API_KEY_FILE, DEFAULT_STT_MODEL, readApiKey } from "./scribe.js";
 import { runCommand, transcribeAudio } from "./transcribe.js";
 import { DEFAULT_CONFIG, failure } from "./whisper.js";
+import type { EngineName } from "./whole.js";
 
-export const hostContract = defineRpcContract({
-  ...experimental_aiServicesHostContract,
-  ...serverHostContract,
-});
+export const hostContract = serverHostContract;
+type Context = ExperimentalHostRpcContext<typeof hostSignals>;
 
 const CONFIG_FILE = "config.json";
 
 async function readConfig(dataDir: string): Promise<WhisperConfig> {
-  let config = DEFAULT_CONFIG;
   try {
     const parsed = whisperConfigSchema.safeParse(
       JSON.parse(await readFile(path.join(dataDir, CONFIG_FILE), "utf8")),
     );
-    if (parsed.success) config = parsed.data;
+    if (parsed.success) return parsed.data;
   } catch {
     // defaults
   }
-  claudeProxy = config.claudeProxy;
-  return config;
+  return DEFAULT_CONFIG;
 }
 
 async function writeConfig(dataDir: string, config: WhisperConfig): Promise<void> {
@@ -41,21 +37,23 @@ async function writeConfig(dataDir: string, config: WhisperConfig): Promise<void
 }
 
 /** The Claude CLI runs in a private, empty directory beside the host's data (no project settings, no CLAUDE.md). */
-function claudeCwd(dataDir: string): string {
-  return path.join(dataDir, "claude-cwd");
-}
-
-/** The latest config's Claude route; every CLI start reads it (and the pooler's token file) afresh. */
-let claudeProxy: WhisperConfig["claudeProxy"] = null;
-function claudeRuntime(dataDir: string): ClaudeRuntime {
-  return { cwd: claudeCwd(dataDir), env: () => poolEnv(claudeProxy) };
+function claudeRuntime(context: Context): ClaudeRuntime {
+  return { cwd: path.join(context.experimental_paths.dataDir, "claude-cwd") };
 }
 
 /** One formatter per worker: it keeps a warm spare CLI process while dictation is happening. */
 let formatter: ClaudeFormatter | null = null;
-function formatterFor(dataDir: string): ClaudeFormatter {
-  formatter ??= new ClaudeFormatter(claudeRuntime(dataDir));
-  return formatter;
+
+/** The clean-up for one dictation. Its CLI starts right away, so it is up by the time the text is there. */
+function cleanUp(config: WhisperConfig, route: ClaudeRoute | null, context: Context): FormatFn | null {
+  if (!config.polish) return null;
+  formatter ??= new ClaudeFormatter({
+    ...claudeRuntime(context),
+    onOutcome: (problem) => void context.experimental_emitSignal("cleanUp", { problem }).catch(() => {}),
+  });
+  const claude = { model: config.formatModel, route };
+  formatter.warm({ ...claude, translate: config.translate });
+  return formatFn(formatter, claude);
 }
 
 /** Recording sessions live for the worker's lifetime; the outcome of each is one `rec` signal. */
@@ -66,44 +64,48 @@ type EmitRec = (payload: import("./contract.js").RecSignal) => Promise<void>;
 
 async function finishAndEmit(entry: SessionEntry, emit: EmitRec, lease: { dispose(): Promise<void> } | null): Promise<void> {
   entry.finishing = true;
-  const at = Date.now();
   try {
     const result = await entry.session.finish();
     if (result.ok) {
       await emit({
         ok: true,
         id: entry.id,
-        at,
-        mime: entry.mime,
+        at: Date.now(),
+        engine: result.engine ?? "scribe",
         model: result.model ?? entry.model,
         language: result.language,
-        durationMs: result.durationMs,
+        durationMs: Math.round(result.durationMs),
         rawText: result.rawText,
         text: result.text,
         polished: result.polished,
         translated: result.translated,
-        asrMs: result.asrMs,
-        polishMs: result.polishMs,
+        asrMs: Math.round(result.asrMs),
+        polishMs: result.polishMs === null ? null : Math.round(result.polishMs),
         chunks: result.chunks,
+        note: result.note ?? null,
       });
     } else {
-      await emit({ ok: false, id: entry.id, at, code: result.code, message: result.message });
+      await emit({ ok: false, id: entry.id, at: Date.now(), code: result.code, message: result.message });
     }
   } catch (error) {
-    await emit({ ok: false, id: entry.id, at, code: "request_failed", message: error instanceof Error ? error.message : String(error) }).catch(() => {});
+    await emit({ ok: false, id: entry.id, at: Date.now(), code: "request_failed", message: error instanceof Error ? error.message : String(error) }).catch(() => {});
   } finally {
-    sessions.delete(entry.id);
+    sessions.delete(entry.id, entry);
     await lease?.dispose().catch(() => {});
   }
 }
 
-function recordingConfig(config: WhisperConfig, sttModel: string, apiKey: string | null, dataDir: string) {
+async function recordingConfig(config: WhisperConfig, sttModel: string, format: FormatFn | null, engines: readonly EngineName[], { dataDir, tempDir }: Context["experimental_paths"]): Promise<RecordingConfig> {
+  const [apiKey, model] = await Promise.all([readApiKey(dataDir), findLocalModel(config.modelsDir, os.homedir(), readdir)]);
   return {
     sttModel,
     apiKey,
     polish: config.polish,
     translate: config.translate,
-    format: config.polish ? formatFn(formatterFor(dataDir), config.formatModel) : null,
+    format,
+    engines,
+    whisper: { model, threads: config.threads },
+    tempRoot: tempDir,
   };
 }
 
@@ -111,22 +113,20 @@ export default experimental_defineHostEntry({
   contract: hostContract,
   experimental_signals: hostSignals,
   handlers: {
-    recStart: async ({ id, mime, model }, context) => {
-      const dataDir = context.experimental_paths.dataDir;
-      const config = await readConfig(dataDir);
-      const engine = selectEngine(model ?? config.sttModel, config.sttModel);
-      if (engine.kind !== "scribe") return { ok: false as const, message: "Streaming recordings need ElevenLabs Scribe; whisper.cpp models go through bb's own path." };
-      // Start the formatter's CLI now, while the user is still talking.
-      if (config.polish) formatterFor(dataDir).warm(config.formatModel, config.translate);
-      const apiKey = await readApiKey(dataDir);
-      const entry = sessions.start({ id, mime, model: engine.model, session: createSession(recordingConfig(config, engine.model, apiKey, dataDir), { streaming: true }), startedAt: Date.now() });
-      // Retained so the daemon does not idle-stop the worker mid-recording.
-      const lease = context.experimental_retainWorker();
-      (entry as SessionEntry & { lease?: typeof lease }).lease = lease;
+    recStart: async ({ id, mime, model, live, engines, claude }, context) => {
+      const config = await readConfig(context.experimental_paths.dataDir);
+      const picked = selectEngine(model ?? config.sttModel, config.sttModel);
+      const sttModel = picked.kind === "scribe" ? picked.model : DEFAULT_STT_MODEL;
+      const session = createSession(await recordingConfig(config, sttModel, cleanUp(config, claude, context), engines, context.experimental_paths), {
+        live,
+        onStage: (engine, why) => void context.experimental_emitSignal("recStage", { id, engine, why }).catch(() => {}),
+      });
+      // Retained so the daemon does not idle-stop the worker while a recording is in progress.
+      sessions.start({ id, mime, model: sttModel, session, startedAt: Date.now(), lease: context.experimental_retainWorker() });
       if (sweeper === null) {
         sweeper = setInterval(() => {
           for (const dropped of sessions.sweep(Date.now(), SESSION_IDLE_MS)) {
-            void context.experimental_emitSignal("rec", { ok: false, id: dropped, at: Date.now(), code: "abandoned", message: "The recording never finished (the browser went away)." }).catch(() => {});
+            void context.experimental_emitSignal("rec", { ok: false, id: dropped, at: Date.now(), code: "abandoned", message: "No audio arrived for a while." }).catch(() => {});
           }
           if (sessions.size === 0 && sweeper !== null) {
             clearInterval(sweeper);
@@ -148,32 +148,20 @@ export default experimental_defineHostEntry({
       const entry = sessions.get(id);
       if (entry === null) return { ok: false as const, message: `No recording "${id}" in progress.` };
       if (entry.finishing) return { ok: true as const };
-      void finishAndEmit(entry, (payload) => context.experimental_emitSignal("rec", payload), (entry as SessionEntry & { lease?: { dispose(): Promise<void> } }).lease ?? null);
+      void finishAndEmit(entry, (payload) => context.experimental_emitSignal("rec", payload), entry.lease);
       return { ok: true as const };
     },
     recCancel: async ({ id }) => {
       const entry = sessions.get(id);
       if (entry === null) return { ok: true as const };
       entry.session.cancel();
-      sessions.delete(id);
-      await (entry as SessionEntry & { lease?: { dispose(): Promise<void> } }).lease?.dispose().catch(() => {});
+      sessions.delete(id, entry);
+      await entry.lease?.dispose().catch(() => {});
       return { ok: true as const };
     },
-    recTranscribe: async ({ id, mime, model, data }, context) => {
-      const dataDir = context.experimental_paths.dataDir;
-      const config = await readConfig(dataDir);
-      const engine = selectEngine(model ?? config.sttModel, config.sttModel);
-      if (engine.kind !== "scribe") return { ok: false as const, message: "Retries need ElevenLabs Scribe." };
-      if (config.polish) formatterFor(dataDir).warm(config.formatModel, config.translate);
-      const apiKey = await readApiKey(dataDir);
-      const entry = sessions.start({ id, mime, model: engine.model, session: createSession(recordingConfig(config, engine.model, apiKey, dataDir), { streaming: false }), startedAt: Date.now() });
-      entry.session.append(Buffer.from(data, "base64"));
-      void finishAndEmit(entry, (payload) => context.experimental_emitSignal("rec", payload), context.experimental_retainWorker());
-      return { ok: true as const };
-    },
+    recActive: async () => ({ ids: sessions.ids }),
     configure: async (config, context) => {
       await writeConfig(context.experimental_paths.dataDir, config);
-      claudeProxy = config.claudeProxy;
       return { ok: true as const };
     },
     setApiKey: async ({ key }, context) => {
@@ -184,31 +172,22 @@ export default experimental_defineHostEntry({
       await chmod(file, 0o600);
       return { ok: true as const };
     },
-    classify: async ({ texts }, context) => {
-      const dataDir = context.experimental_paths.dataDir;
-      const config = await readConfig(dataDir);
-      return { labels: await classifyTexts(claudeRuntime(dataDir), { texts, model: config.formatModel, signal: context.signal }) };
+    classify: async ({ texts, claude }, context) => {
+      const { formatModel: model } = await readConfig(context.experimental_paths.dataDir);
+      return { labels: await classifyTexts(claudeRuntime(context), { texts, model, route: claude, signal: context.signal }) };
     },
-    profile: async ({ sample, stats }, context) => {
-      const dataDir = context.experimental_paths.dataDir;
-      const config = await readConfig(dataDir);
-      const persona = await generatePersona(claudeRuntime(dataDir), { sample, stats, model: config.formatModel, signal: context.signal });
+    profile: async ({ sample, stats, claude }, context) => {
+      const { formatModel: model } = await readConfig(context.experimental_paths.dataDir);
+      const persona = await generatePersona(claudeRuntime(context), { sample, stats, model, route: claude, signal: context.signal });
       return persona === null ? { ok: false as const } : { ok: true as const, ...persona };
     },
-    "ai.inference.complete": async (input) =>
-      failure(
-        "request_failed",
-        `Local Voice serves voice transcription only; "${input.serviceId}" offers no inference.`,
-      ),
     "ai.voice.transcribe": async (input, context) => {
       if (input.serviceId !== LOCAL_VOICE_SERVICE_ID) {
         return failure("request_failed", `This plugin serves no AI service "${input.serviceId}".`);
       }
       const dataDir = context.experimental_paths.dataDir;
       const config = await readConfig(dataDir);
-      // Boot the formatter's CLI while Scribe works.
-      const formatModel = config.formatModel;
-      if (config.polish && selectEngine(input.model, config.sttModel).kind === "scribe") formatterFor(dataDir).warm(formatModel, config.translate);
+      const format = selectEngine(input.model, config.sttModel).kind === "scribe" ? cleanUp(config, input.claude, context) : null;
       try {
         const result = await transcribeAudio(
           {
@@ -225,7 +204,7 @@ export default experimental_defineHostEntry({
             run: runCommand,
             signal: context.signal,
             apiKey: await readApiKey(dataDir),
-            format: config.polish ? formatFn(formatterFor(dataDir), formatModel) : null,
+            format,
           },
         );
         if (!result.ok) return result;

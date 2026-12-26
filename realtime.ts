@@ -2,10 +2,11 @@
 // and streamed to ElevenLabs while the user talks, so at Stop only the last
 // fraction of a second is left to recognise (~0.2 s, where the batch path
 // waited ~1 s on its last chunk). Anything going wrong on the way hands every
-// byte received to the batch path (RecordingSession); the audio is never lost.
+// byte received to the whole-recording path (WholeSession); the audio is never lost.
 import { spawn } from "node:child_process";
 import { hasDevanagari } from "./formatter.js";
 import { KEYTERMS } from "./scribe.js";
+import { DEAD_MIC_NOTE, SHORT_TEXT_NOTE, SpeechMeter, looksTruncated } from "./speech.js";
 import type { SessionResult } from "./stream.js";
 
 export const REALTIME_URL = "wss://api.elevenlabs.io/v1/speech-to-text/realtime";
@@ -14,6 +15,15 @@ export const REALTIME_MODEL = "scribe_v2_realtime";
 export const MAX_CHUNK_BYTES = 8000;
 /** How long Stop waits for the session to open and the last transcript to come back before the batch path takes over. */
 export const FINAL_WAIT_MS = 5000;
+/** After the last commit, this long without another message means every transcript is in. */
+export const SETTLE_MS = 350;
+/**
+ * Audio decoded in the last few seconds of the clock, when it is much more than was spoken in them,
+ * is a backlog (the phone came back online, or sent the whole file). Realtime would still be working
+ * through it at Stop, so the whole-recording path takes over.
+ */
+const BACKLOG_WINDOW_MS = 3000;
+const BACKLOG_MS = 6000;
 const PCM_BYTES_PER_MS = 32;
 /** A commit has to ride on an audio message; this much silence when nothing is left to send. */
 const COMMIT_PAD = Buffer.alloc(20 * PCM_BYTES_PER_MS);
@@ -113,6 +123,7 @@ export interface RealtimeDeps {
   startDecoder?: StartDecoder;
   keyterms?: readonly string[];
   finalWaitMs?: number;
+  settleMs?: number;
   now?: () => number;
 }
 
@@ -146,19 +157,28 @@ export class RealtimeSession implements Session {
   /** Transcripts ElevenLabs committed at pauses, in order. */
   private readonly segments: string[] = [];
   private onOpen: (() => void) | null = null;
-  /** Set while the final commit is out; the transcript that answers it (null = failed). */
-  private onFinal: ((text: string | null) => void) | null = null;
+  /** Set while the final commit is out: called on every message, and with `null` when the session failed. */
+  private onAnswer: ((kind: "committed" | "partial" | null) => void) | null = null;
+  /** Words heard but not committed yet. */
+  private pendingPartial = false;
+  private readonly meter = new SpeechMeter();
+  /** When audio was decoded, and how much, over the backlog window. */
+  private readonly arrivals: { at: number; ms: number }[] = [];
   private finished = false;
+  /** The whole-recording path once it has taken over, so a cancel reaches it. */
+  private whole: Session | null = null;
   private readonly controller = new AbortController();
   private lastActivity: number;
   private readonly socket: RealtimeSocket | null;
   private readonly decoder: PcmDecoder;
   private readonly now: () => number;
   private readonly finalWaitMs: number;
+  private readonly settleMs: number;
 
   constructor(private readonly o: RealtimeDeps) {
     this.now = o.now ?? (() => Date.now());
     this.finalWaitMs = o.finalWaitMs ?? FINAL_WAIT_MS;
+    this.settleMs = o.settleMs ?? SETTLE_MS;
     this.lastActivity = this.now();
     this.decoder = (o.startDecoder ?? startFfmpegDecoder)(
       (pcm) => this.onPcm(pcm),
@@ -189,6 +209,8 @@ export class RealtimeSession implements Session {
 
   private onPcm(chunk: Buffer): void {
     this.pcmBytes += chunk.length;
+    this.meter.push(chunk);
+    this.noteArrival(chunk.length / PCM_BYTES_PER_MS);
     if (this.failure !== null) return;
     const joined = this.carry.length === 0 ? chunk : Buffer.concat([this.carry, chunk]);
     const even = joined.length - (joined.length % 2);
@@ -197,6 +219,17 @@ export class RealtimeSession implements Session {
     const pcm = joined.subarray(0, even);
     if (this.opened) this.send(pcm, false);
     else this.unsent.push(pcm);
+  }
+
+  private noteArrival(ms: number): void {
+    const at = this.now();
+    this.arrivals.push({ at, ms });
+    while (this.arrivals.length > 0 && at - this.arrivals[0]!.at > BACKLOG_WINDOW_MS) this.arrivals.shift();
+  }
+
+  private get behind(): boolean {
+    const since = this.now() - BACKLOG_WINDOW_MS;
+    return this.arrivals.reduce((sum, a) => (a.at >= since ? sum + a.ms : sum), 0) > BACKLOG_MS;
   }
 
   private send(pcm: Buffer, commit: boolean): void {
@@ -228,15 +261,16 @@ export class RealtimeSession implements Session {
         return;
       }
       case "committed_transcript": {
+        // Every transcript counts, in order. One from an earlier pause can still arrive after the final commit.
         const text = typeof message.text === "string" ? message.text.trim() : "";
-        // After the final commit, the next transcript answers it; one already on its way from a pause only carried audio before it.
-        if (this.onFinal !== null) {
-          const answer = this.onFinal;
-          this.onFinal = null;
-          answer(text);
-        } else if (text !== "") {
-          this.segments.push(text);
-        }
+        if (text !== "") this.segments.push(text);
+        this.pendingPartial = false;
+        this.onAnswer?.("committed");
+        return;
+      }
+      case "partial_transcript": {
+        this.pendingPartial = typeof message.text === "string" && message.text.trim() !== "";
+        this.onAnswer?.("partial");
         return;
       }
       default:
@@ -264,33 +298,48 @@ export class RealtimeSession implements Session {
       }
     }
     this.onOpen?.();
-    this.onFinal?.(null);
+    this.onAnswer?.(null);
     this.onOpen = null;
-    this.onFinal = null;
+    this.onAnswer = null;
   }
 
   /** Stop and throw everything away. */
   cancel(): void {
     this.finished = true;
     this.controller.abort();
+    this.whole?.cancel();
     this.close();
   }
 
-  /** Flush the decoder, commit what is left and wait for its transcript; null when realtime cannot answer in time. */
-  private async finalTranscript(): Promise<string | null> {
+  /** Flush the decoder, commit what is left and wait until every transcript is in; false when realtime cannot answer in time. */
+  private async collectRest(): Promise<boolean> {
     const deadline = this.now() + this.finalWaitMs;
-    if (this.failure !== null) return null;
-    if ((await within(this.decoder.end(), deadline - this.now())) === TIMED_OUT) return null;
+    if (this.failure !== null) return false;
+    if ((await within(this.decoder.end(), deadline - this.now())) === TIMED_OUT) return false;
+    if (this.behind) return false;
     if (!this.opened && this.failure === null) {
       await within(new Promise<void>((resolve) => (this.onOpen = resolve)), deadline - this.now());
       this.onOpen = null;
     }
-    if (!this.opened || this.failure !== null) return null;
-    const answer = new Promise<string | null>((resolve) => (this.onFinal = resolve));
+    if (!this.opened || this.failure !== null) return false;
+    const settled = new Promise<boolean>((resolve) => {
+      let timer: ReturnType<typeof setTimeout> | null = null;
+      let answered = false;
+      this.onAnswer = (kind) => {
+        if (timer !== null) clearTimeout(timer);
+        timer = null;
+        if (kind === null) {
+          resolve(false);
+          return;
+        }
+        if (kind === "committed") answered = true;
+        if (answered && !this.pendingPartial) timer = setTimeout(() => resolve(true), this.settleMs);
+      };
+    });
     this.send(Buffer.alloc(0), true);
-    const text = await within(answer, deadline - this.now());
-    this.onFinal = null;
-    return text === TIMED_OUT ? null : text;
+    const complete = await within(settled, deadline - this.now());
+    this.onAnswer = null;
+    return complete === true;
   }
 
   /** Commit the rest, join the transcripts, format once over the whole text. */
@@ -298,26 +347,40 @@ export class RealtimeSession implements Session {
     if (this.finished) return { ok: false, code: "cancelled", message: "The recording was cancelled." };
     this.finished = true;
     const stoppedAt = this.now();
-    const last = await this.finalTranscript();
+    const complete = await this.collectRest();
     this.close();
-    if (this.controller.signal.aborted) return { ok: false, code: "cancelled", message: "The recording was cancelled." };
+    const cancelled: SessionResult = { ok: false, code: "cancelled", message: "The recording was cancelled." };
+    if (this.controller.signal.aborted) return cancelled;
     const received = this.parts.reduce((sum, p) => sum + p.length, 0);
-    if (last === null || (this.pcmBytes === 0 && received > 0)) {
-      const batch = this.o.fallback();
-      for (const part of this.parts) batch.append(part);
-      return batch.finish();
-    }
-    if (last !== "") this.segments.push(last);
-    const rawText = this.segments.join(" ").trim();
+    if (!complete || (this.pcmBytes === 0 && received > 0)) return this.wholeRecording();
+    const heard = this.segments.join(" ").trim();
+    const speechMs = this.meter.speechMs;
+    if (!looksTruncated(heard, speechMs)) return this.liveResult(heard, stoppedAt, speechMs);
+    // Far fewer words than were spoken: recognise the whole recording again and keep the fuller text.
+    const again = await this.wholeRecording();
+    if (this.controller.signal.aborted) return cancelled;
+    if (heard === "" || (again.ok && again.rawText.length >= heard.length)) return again;
+    return { ...(await this.liveResult(heard, stoppedAt, speechMs)), note: SHORT_TEXT_NOTE };
+  }
+
+  private wholeRecording(): Promise<SessionResult> {
+    const whole = this.o.fallback();
+    this.whole = whole;
+    for (const part of this.parts) whole.append(part);
+    return whole.finish();
+  }
+
+  private async liveResult(rawText: string, stoppedAt: number, speechMs: number): Promise<Extract<SessionResult, { ok: true }>> {
     const durationMs = Math.round(this.pcmBytes / PCM_BYTES_PER_MS);
     const asrMs = this.now() - stoppedAt;
     const chunks = this.segments.length;
     if (rawText === "") {
-      return { ok: true, text: "", rawText: "", language: null, durationMs, asrMs, polishMs: null, polished: false, translated: false, chunks, model: REALTIME_MODEL };
+      const silence = { ok: true as const, text: "", rawText: "", language: null, durationMs, asrMs, polishMs: null, polished: false, translated: false, chunks, model: REALTIME_MODEL, speechMs };
+      return this.meter.dead ? { ...silence, note: DEAD_MIC_NOTE } : silence;
     }
     const language = hasDevanagari(rawText) ? "Hindi" : "English";
     const translated = this.o.translate && language !== "English";
-    const raw = { ok: true as const, text: rawText, rawText, language, durationMs, asrMs, polishMs: null, polished: false, translated: false, chunks, model: REALTIME_MODEL };
+    const raw = { ok: true as const, text: rawText, rawText, language, durationMs, asrMs, polishMs: null, polished: false, translated: false, chunks, model: REALTIME_MODEL, speechMs };
     if (this.o.polish === null) return raw;
     const polishStarted = this.now();
     try {

@@ -1,6 +1,5 @@
 // The "voice everywhere" content script: one floating mic button that docks
-// to whichever text input has focus, records (streaming slices to the plugin
-// as it goes), and inserts the transcript at the caret.
+// to whichever text input has focus, records, and inserts the text at the caret.
 
 export const COMPOSER_ROOT_SELECTOR = "[data-app-composer]";
 export const DOCK_ATTR = "data-bb-whisper-dock";
@@ -12,14 +11,21 @@ const DOCK_INSET = 6;
 
 export type DockState = "idle" | "recording" | "transcribing" | "error";
 
+export interface Dictation {
+  text: string;
+  /** The text is in the field: it need not be offered again. */
+  used(): void;
+}
 export interface Recorder {
-  /** Stop, wait for the transcript. Rejects with the reason when it fails (the audio is kept in History). */
-  stop(signal: AbortSignal): Promise<string>;
-  /** Stop and discard; never rejects. */
+  /** Stop and wait for the text. Rejects with the reason when there is none; the audio is kept either way. */
+  stop(): Promise<Dictation>;
+  /** The user did not want it. */
   cancel(): void;
+  /** Nobody is here to wait any more: stop, and have it transcribed all the same. */
+  leave(): void;
 }
 
-/** A failure that kept the audio: `clipId` is the History row a retry can be started from. */
+/** A failure that a retry may cure: `clipId` is the recording to retry. */
 export interface RetryableFailure extends Error {
   clipId: number | null;
 }
@@ -27,8 +33,8 @@ export interface RetryableFailure extends Error {
 export interface DockDeps {
   signal: AbortSignal;
   createRecorder: () => Promise<Recorder>;
-  /** Transcribe a kept clip again; resolves to the text. Without it the dock only points at History. */
-  retry?: (clipId: number, signal: AbortSignal) => Promise<string>;
+  /** Get the text of a kept recording after all. */
+  retry?: (clipId: number) => Promise<Dictation>;
   /** Turn a failure into the dock's tooltip. */
   describeFailure?: (error: unknown) => string;
   doc?: Document;
@@ -188,13 +194,12 @@ export function mountVoiceDock(deps: DockDeps): () => void {
   const retryDisplayMs = deps.retryDisplayMs ?? 20_000;
   const describeFailure = deps.describeFailure ?? ((error: unknown) => (error instanceof Error && error.message !== "" ? error.message : "Voice transcription failed"));
   const now = deps.now ?? (() => Date.now());
-  const abort = new AbortController();
 
   let disposed = false;
   let target: HTMLElement | null = null;
   let state: DockState = "idle";
   let recorder: Recorder | null = null;
-  /** The History row a click can retry while the dock shows the failure. */
+  /** The recording a click can retry while the dock shows the failure. */
   let retryClipId: number | null = null;
   let startedAt = 0;
   let errorTimer: ReturnType<typeof setTimeout> | null = null;
@@ -280,10 +285,7 @@ export function mountVoiceDock(deps: DockDeps): () => void {
     dock.classList.remove("bbw-dock-retry");
     setState("transcribing");
     try {
-      const text = (await run(clipId, abort.signal)).trim();
-      if (disposed) return;
-      if (text !== "" && target !== null && target.isConnected) insertTextAtCursor(target, text);
-      finish();
+      insert(await run(clipId));
     } catch (error) {
       if (disposed) return;
       showError(describeFailure(error), failureClipId(error) ?? clipId);
@@ -318,14 +320,23 @@ export function mountVoiceDock(deps: DockDeps): () => void {
     }
     setState("transcribing");
     try {
-      const text = (await active.stop(abort.signal)).trim();
-      if (disposed) return;
-      if (text !== "" && target !== null && target.isConnected) insertTextAtCursor(target, text);
-      finish();
+      insert(await active.stop());
     } catch (error) {
       if (disposed) return;
       showError(describeFailure(error), failureClipId(error));
     }
+  }
+
+  /** A text that finds its field gone is not used up: bb's composer offers it. */
+  function insert(dictation: Dictation): void {
+    if (disposed) return;
+    const text = dictation.text.trim();
+    if (text === "") dictation.used();
+    else if (target !== null && target.isConnected) {
+      insertTextAtCursor(target, text);
+      dictation.used();
+    }
+    finish();
   }
 
   function finish(): void {
@@ -388,7 +399,6 @@ export function mountVoiceDock(deps: DockDeps): () => void {
   const dispose = () => {
     if (disposed) return;
     disposed = true;
-    abort.abort();
     deps.signal.removeEventListener("abort", dispose);
     doc.removeEventListener("focusin", onFocusIn, true);
     doc.removeEventListener("focusout", onFocusOut, true);
@@ -400,7 +410,7 @@ export function mountVoiceDock(deps: DockDeps): () => void {
     mutations.disconnect();
     resizeObserver?.disconnect();
     if (errorTimer !== null) clearTimeout(errorTimer);
-    recorder?.cancel();
+    recorder?.leave();
     recorder = null;
     dock.remove();
   };
